@@ -404,7 +404,25 @@ def _try_engine(kind, num_threads, hotwords=None):
     return None, f"未知引擎 {kind!r}"
 
 
-def load_engine(num_threads=4, hotwords=None):
+def _auto_threads():
+    """单个识别实例该拿几个线程。
+
+    ★ v1.40.8：并行预取会同时起 8 个 Haas 实例。每个都吃满 4 线程的话，
+    8 核 16 线程的机器上就是 32 线程在抢，实测加速只有 1.86x 而不是 8x。
+    按「总预算 ≈ 逻辑核数」分：实例多的时候每个少拿点，靠并发补。
+    （实测：内层 4 线程 + 外层 8 并发 = 3.49 秒；内层 1 + 外层 12 = 2.80 秒，
+      证明少给内层、多开外面更快。）
+    4 核以下的机器直接给 1，避免和 whisper 抢。
+    """
+    import os as _os
+    c = _os.cpu_count() or 4
+    # 并行预取会同时起 ~c/2 个实例（见 whisper_split._auto_workers），
+    # 所以单实例只分到 c / (c/2) = 2 个线程，总数正好压回 c。
+    w = max(2, min(8, c // 2))
+    return max(1, min(4, c // w))
+
+
+def load_engine(num_threads=None, hotwords=None):
     """加载识别引擎，带多级降级。
 
     返回 (engine, note)：
@@ -414,6 +432,9 @@ def load_engine(num_threads=4, hotwords=None):
     降级链（auto 模式）：zipformer → haas → sensevoice
     指定单一引擎时：只试那一个，失败就抛异常（方便排查）
     """
+    # ★ v1.40.8：num_threads=None 表示按机器核数自动定，见 _auto_threads()。
+    if num_threads is None:
+        num_threads = _auto_threads()
     # 指定了具体引擎 → 只试它，不降级
     if ENGINE_ENV in MANUAL_ENGINES:
         eng, err = _try_engine(ENGINE_ENV, num_threads, hotwords)

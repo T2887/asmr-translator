@@ -147,8 +147,14 @@ fn run_all(
         match pipeline::prepare_0pre_cancellable(&[file.clone()], &|| token.is_cancelled()) {
             Ok((_n, lines)) => logs(&tx, lines),
             Err(e) => {
-                log(&tx, format!("[失败] 准备阶段出错：{e}"));
-                break;
+                // ★ v1.40.9（选项 B）：准备阶段失败也只跳过这个文件。
+                //   原来 break 会让整批停在第一个坏文件上。
+                log(&tx, format!("[失败] 准备阶段出错：{e}，跳过这个文件，继续下一个"));
+                let _ = tx.send(Ev::FileAborted {
+                    idx,
+                    cancelled: token.is_cancelled(),
+                });
+                continue;
             }
         }
 
@@ -171,6 +177,8 @@ fn run_all(
         let segs: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
         let mut failed = false;
+        // ★ v1.40.9：本文件是否失败（区分「这个文件失败」和「整批要停」）。
+        let mut file_failed = false;
         for stage in 1..=n_stages {
             if token.is_cancelled() {
                 break;
@@ -281,11 +289,24 @@ fn run_all(
                         ),
                     );
                 } else {
+                    // ★ v1.40.9（用户拍板选项 B）：单个文件失败【不再中止整批】。
+                    //
+                    //   原来这里是 `failed = true; break;`，等于一个文件出问题
+                    //   就把剩下几十个全停掉。实测 m28070：80 个文件排到第 32 个，
+                    //   那个片子 VAD 只圈出 2.3 秒语音，第 3 步分离崩了
+                    //   （audio_separator 不接受比 chunk 短的音频），
+                    //   于是后面 48 个文件一个都没跑，「队列处理结束」直接收摊。
+                    //   用户明确要求：单文件失败跳过，继续跑下一个。
+                    //
+                    //   现在改成：记一条明确的失败日志，标记这个文件失败，
+                    //   结束【当前文件】的阶段循环（continue 'file），
+                    //   外层继续处理队列里的下一个。
+                    //   整批仍然会因为【用户点停止】而中断（下面 token 判断）。
                     log(
                         &tx,
-                        format!("[失败] 第{stage}步退出码 = {}，流水线中止", r.code),
+                        format!("[失败] 第{stage}步退出码 = {}，跳过这个文件，继续下一个", r.code),
                     );
-                    failed = true;
+                    file_failed = true;
                     break;
                 }
             }
@@ -299,7 +320,7 @@ fn run_all(
             ready.store(false, Ordering::Relaxed);
         }
 
-        if failed || token.is_cancelled() {
+        if failed || file_failed || token.is_cancelled() {
             let _ = pipeline::purge_process_files(true);
             // 告诉界面这一行结束了（失败 / 被停止）—— 否则它会一直停在
             // 「处理中」，用户看到的就是「明明终止了还写着处理中」。
@@ -307,6 +328,11 @@ fn run_all(
                 idx,
                 cancelled: token.is_cancelled(),
             });
+            // ★ v1.40.9：单个文件失败【继续下一个】，只有「整批要停」
+            //   （failed，即用户在别处要求中止）或被取消时才跳出队列循环。
+            if file_failed && !failed && !token.is_cancelled() {
+                continue;
+            }
             break;
         }
 
@@ -337,6 +363,14 @@ fn run_all(
         //     下一轮点「开始处理」→ 清上一轮（main.rs 的 start() 里）
         //
         //   这样磁盘上最多留最后一批的中间产物，不会越积越多。
+        //
+        // ★ v1.40.8：但「一批」如果是 80 个文件、进程不重启，start() 只跑一次，
+        //   1audio 就会按「约 1.2 GB × 文件数」累积（D 盘 49 GB，40 个文件就满，
+        //   之后全线报磁盘不足）。所以这里补一次只清 1audio 的清理：
+        //     purge_process_files(false) —— include_pre=false，0pre 里用户手动
+        //     放的素材不动；2vad 里的 json 也不动（校对界面的「识别原文」列要靠它）。
+        //   1audio 的那条 vocal wav 校对用不上（原始音频在用户自己的视频里）。
+        let _ = pipeline::purge_process_files(false);
         let _ = tx.send(Ev::FileDone { idx });
     }
 

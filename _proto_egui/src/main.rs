@@ -98,6 +98,11 @@ struct App {
     /// 点「开始处理」后正在后台扫「这个片子是不是已经自带字幕」。
     /// 扫描期间按钮显示「检查字幕…」且不可点。
     prechecking: bool,
+    /// v1.40.8：预检进度。扫描线程每处理一个文件就把这个计数 +1，
+    /// 界面按 10 个一档打到日志里，让用户看到「已检查 N/总数」。
+    precheck_done: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    precheck_total: usize,
+    precheck_seen: usize,
     /// 后台扫描的结果通道。Some = 还在扫，None = 没在扫。
     precheck_rx: Option<std::sync::mpsc::Receiver<subscan::PrecheckResult>>,
     /// 这一批文件已经扫过了。收到结果就置 true ——
@@ -130,6 +135,13 @@ struct App {
     /// 日文是单独成文件（`<名字>.jpn.srt`）还是并进中文那一份（一条字幕两行）。
     /// 只有 `jpn_sub` 打开时才在界面上出现。
     jpn_separate: bool,
+    /// ★ v1.40.8：是否用人声复核（Haas-ja 把可疑段再听一遍）。
+    ///
+    /// 只对全量 / 精简模式有效（兼容模式本来就靠 Haas 转写，不需要这道闸）。
+    /// 开着 → 字幕更准（能清掉舔耳、接吻、呼吸这些没人说话处的假字幕）；
+    /// 关着 → 退回旧行为，只靠 VAD 边界 + whisper 自己的输出，快但更容易留假字幕。
+    /// 默认【开】：准确度优先，这也是一直以来的默认行为。
+    human_gate: bool,
     /// 首帧按显示器尺寸校准过窗口大小了吗（只做一次）
     sized_to_screen: bool,
     /// 上一帧「标题区 + 环境卡」占掉的高度（用它算卡片高度，避免同帧自我反馈）
@@ -227,6 +239,16 @@ struct App {
     /// 独立于 current_action —— 后者是字幕行，每 0.3 秒刷一次，
     /// 会把每 20 段才输出一次的段进度冲掉（实测丢过）。
     seg_progress: String,
+    /// ★ v1.40.8：复核字幕这一子阶段的进度（None = 不在复核）。
+    ///
+    /// 为什么单独存：第 4 步 whisper 解码完之后还要拿 Haas-ja 复核字幕
+    /// （1147 秒素材约 35 秒，2.1 小时素材约 2 分钟）。这段时间 tqdm 已满、
+    /// stage_frac 恒为 1.0，进度条就钉死在 97% 不动，用户以为卡死（m28054）。
+    /// 存成 (已复核, 总数) 就能把这一段也算进进度和 ETA。
+    ///
+    /// ★ 第三个字段是「复核开始的时刻」—— 算剩余必须用它，
+    ///   不能用「整个文件的已用时间」（踩过：显示成 95 小时）。
+    checking: Option<(u32, u32, Option<std::time::Instant>)>,
     stage: usize,
     done_stages: usize,
     stage_frac: f64,
@@ -296,6 +318,9 @@ impl Default for App {
             sub_fmt: srt::SubFmt::Srt,
             embed_soft: false,
             prechecking: false,
+            precheck_done: None,
+            precheck_total: 0,
+            precheck_seen: 0,
             precheck_rx: None,
             prechecked: false,
             skip_note: std::collections::HashMap::new(),
@@ -304,6 +329,8 @@ impl Default for App {
             asked_and_continue: false,
             jpn_sub: false,
             jpn_separate: false,
+            // ★ 默认开：和以前的默认行为一致（一直都会做 Haas 复核）。
+            human_gate: true,
             sized_to_screen: false,
             used_prev: 0.0,
             body_total_smooth: 0.0,
@@ -348,6 +375,7 @@ impl Default for App {
             bench_deadline: None,
             runtime_stat: String::new(),
             seg_progress: String::new(),
+            checking: None,
             stage: 0,
             done_stages: 0,
             stage_frac: 0.0,
@@ -815,10 +843,16 @@ impl App {
                     let paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
                     let n = paths.len();
                     let (tx, rx) = std::sync::mpsc::channel();
+                    // v1.40.8：扫描线程每处理一个文件就给计数 +1，界面据此显示进度
+                    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let done2 = done.clone();
                     std::thread::spawn(move || {
-                        let _ = tx.send(subscan::precheck(&paths));
+                        let _ = tx.send(subscan::precheck(&paths, &done2));
                     });
                     self.precheck_rx = Some(rx);
+                    self.precheck_done = Some(done);
+                    self.precheck_total = n;
+                    self.precheck_seen = 0;
                     self.prechecking = true;
                     self.push_log(format!(
                         "[预检] 检查 {n} 个文件是否自带字幕（内封 / 画面内嵌）…"
@@ -922,6 +956,12 @@ impl App {
             self.jpn_sub
                 && self.jpn_separate
                 && matches!(self.mode, RunMode::Compat),
+        );
+        // ★ 人声复核只对全量/精简有效（兼容模式走 Haas 转写 + 翻译，没有这道闸）。
+        //   兼容模式下界面那个勾也是灰的，这里再兜一层：
+        //   兼容模式一律传「开」，避免它读到用户在上一个模式里关掉的残留值。
+        backend::set_speech_gate(
+            self.human_gate || matches!(self.mode, RunMode::Compat),
         );
         // ★ 测速弹窗的选择同步到后端（决定翻译脚本用不用 Vulkan）
         backend::set_force_cpu(self.force_cpu_device);
@@ -1156,6 +1196,23 @@ impl App {
     /// 重算总进度：队列级三层加权，只增不减（往回退会让人以为程序出错）。
     ///   总进度 = (已完成文件数 + 当前文件加权进度) / 总文件数 × 100
     fn recompute_progress(&mut self) {
+        // ★ v1.40.8：预检自带字幕阶段（stage 还是 0）也要报进度。
+        //
+        //   预检在流水线之外，一次性扫完 80 个文件要 1~3 分钟；期间
+        //   stage 恒为 0，进度条和「总进度」完全不动，用户看到的
+        //   就是「点了开始但卡住了」（m27761 报障截图）。
+        //   这里按「已检查文件数 / 总数」报，封顶 0.97 同第 4 步。
+        if self.prechecking && self.precheck_total > 0 {
+            let cur = self
+                .precheck_done
+                .as_ref()
+                .map(|d| d.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            let f = (cur as f64 / self.precheck_total as f64).clamp(0.0, 0.97);
+            self.file_prog = f;
+            self.progress_value = f * 100.0;
+            return;
+        }
         if self.files.is_empty() || self.stage == 0 {
             return;
         }
@@ -1172,7 +1229,20 @@ impl App {
         let stage_used = (self.elapsed as f64 - all_done).max(0.0);
         let sp = self.cur_speech.max(0.0);
         let frac_eff = if self.stage_frac > 0.0 {
-            self.stage_frac.clamp(0.0, 1.0)
+            let base = self.stage_frac.clamp(0.0, 1.0);
+            // ★ v1.40.9：第 4 步 tqdm 满了之后还有「复核字幕」。
+            //
+            //   只用 tqdm 的口径，这一段里的进度恒等于 1.0，于是进度条
+            //   钉在 97%（下面封顶）一动不动 —— 而实际还要跑 35 秒~2 分钟，
+            //   用户以为卡死（m28054）。这里把最后 10% 让给复核阶段：
+            //   tqdm 占 0~90%，复核占 90~100%。
+            match self.checking {
+                Some((d, t, _)) if st == 4 && t > 0 => {
+                    let cf = (d as f64 / t as f64).clamp(0.0, 1.0);
+                    base.min(0.9) + 0.1 * cf
+                }
+                _ => base,
+            }
         } else {
             // expected 留 20% 余量；上限 0.95 —— 宁可到不了头，也别提前冲到 100%
             let expected = match st {
@@ -1262,7 +1332,37 @@ impl App {
         // ★ v1.40.2：第 4 步 tqdm 已满但进程还没退 = 正在 stabilize（人声闸逐段
         //   调 Haas）+ 写盘 + 改名。这时候 tqdm_ema 已经被清零，硬算只会得到
         //   「约 10 秒」这个永远不动的假数（m23501）。返回 None → 界面显示「—」。
+        //
+        //   ★ v1.40.8：不过如果已经拿到了复核进度，就能给出真实估计 ——
+        //   按「已复核条数的速度」外推剩下多少。这一段 2.1 小时素材要 2 分钟，
+        //   显示「—」同样是骗人的。
+        //
+        //   ★★ 这里必须用【复核自己的耗时】，不能用整个文件的已用时间。
+        //   踩过的坑（用户实测）：一开始写的是
+        //       used = elapsed - stage_secs 之和
+        //   以为这样能剥出「本阶段已用」，实际上 stage_secs 只累加了
+        //   【已经结束的】阶段（前 3 步约 500 秒），而 elapsed 是整个文件
+        //   的累计（约 2360 秒）→ used ≈ 1860 秒，比复核真实耗时（约 40 秒）
+        //   大 46 倍 → rate 小 46 倍 → left 被放大成 95 小时。
+        //   界面上一秒前还在正常跑，突然显示「约 95 小时 21 分」。
+        //   现在直接用复核开始的 Instant 算，尺度才对。
         if self.stage == 4 && frac >= 0.995 {
+            if let Some((d, t, started)) = self.checking {
+                if d > 0 && t > d {
+                    if let Some(t0) = started {
+                        let used = t0.elapsed().as_secs_f64().max(1.0);
+                        let rate = d as f64 / used;
+                        if rate > 0.0 {
+                            let left = ((t - d) as f64 / rate).max(1.0);
+                            // 复核最多也就几分钟，超过 30 分钟肯定是估算失真，
+                            // 宁可显示「—」也不要甩一个吓人的数。
+                            if left <= 1800.0 {
+                                return Some(left as u64);
+                            }
+                        }
+                    }
+                }
+            }
             return None;
         }
         let remain = match self.stage {
@@ -1347,7 +1447,23 @@ impl App {
         if self.pf.is_some() {
             return;
         }
-        let Some(f) = self.files.iter().rev().find(|f| f.state.contains("完成")) else {
+        // ★ v1.40.9：优先校对【用户选中的那个】任务。
+        //
+        //   原来一律取「最后一个已完成」，但界面上现在允许运行中点选任意
+        //   已完成的任务看它的预览，点「校对字幕」却打开另一个 —— 对不上。
+        //   选中的那个没完成时（还在写）退回原来的规则。
+        let _sel_done = self
+            .sel_idx
+            .filter(|i| {
+                self.files
+                    .get(*i)
+                    .map(|f| f.state.contains("完成"))
+                    .unwrap_or(false)
+            })
+            .and_then(|i| self.files.get(i));
+        let Some(f) = _sel_done.or_else(|| {
+            self.files.iter().rev().find(|f| f.state.contains("完成"))
+        }) else {
             self.push_log("[校对] 还没有已完成的文件");
             return;
         };
@@ -1639,7 +1755,18 @@ impl App {
                     self.stage_frac = 0.0;
                     self.done_stages = stage - 1;
                     self.current_action.clear();
-                    // 换阶段 = 换了一套耗时模型，ETA 的锚点作废
+                    // ★ v1.40.9：换阶段必须清掉上一阶段的段进度。
+                    //
+                    //   实测 m28054：第 2 个文件开跑（第 1 步「提取音频」，本步根本
+                    //   没有段进度），右下「当前动作」却还挂着上一个文件第 4 步遗留
+                    //   的「处理 7150/7168 段（100%）· 518.1 段/分 · 剩约 0 分」，
+                    //   一格数字钉在那里不动 —— 看着就像卡死了。
+                    //
+                    //   seg_progress 原来只在收到非空 segs 时才赋值（见 Tick 分支），
+                    //   永远没人清它。第 1/2 步不发 segs，于是旧串就一直留着。
+                    self.seg_progress.clear();
+                    // ★ v1.40.9：复核进度也归零（同理由，别让新文件继承旧值）。
+                    self.checking = None;
                     self.eta_display = None;
                     self.stage_started_at = Some(std::time::Instant::now());
                     self.had_eta = false;
@@ -1657,6 +1784,51 @@ impl App {
                     }
                     // ★ v1.30.3：段进度（独立通道，不会被字幕行覆盖）
                     if !segs.is_empty() {
+                        // ★ v1.40.9：从段进度文案里拆出「复核字幕 k/N」，
+                        //   单独存一份给进度条和 ETA 用（文案本身照常显示）。
+                        //
+                        //   文案由 pipeline.rs 固定成
+                        //     「复核字幕：第 37/95 条（39%）」
+                        //     「开始复核已产生的字幕（共 95 条）…」
+                        //     「复核完成：95 条字幕已整理」
+                        //   这里只认第一种里的 `第 D/T 条`。
+                        if let Some(rest) = segs.split_once("第 ") {
+                            if segs.starts_with("复核字幕") {
+                                if let Some((d, t)) = rest
+                                    .1
+                                    .split_once('/')
+                                    .and_then(|(ds, ts)| {
+                                        let d = ds.trim().parse::<u32>().ok()?;
+                                        let t = ts
+                                            .split_whitespace()
+                                            .next()
+                                            .and_then(|v| v.parse::<u32>().ok())?;
+                                        Some((d, t))
+                                    })
+                                {
+                                    // ★ 只在「第一次拿到复核进度」时记时刻，
+                                    //   后面一直沿用 —— 这样 used 就是复核阶段
+                                    //   的真实耗时，而不是整个文件的耗时。
+                                    let started = self
+                                        .checking
+                                        .as_ref()
+                                        .and_then(|c| c.2)
+                                        .or_else(|| Some(std::time::Instant::now()));
+                                    self.checking = Some((d, t, started));
+                                }
+                            } else {
+                                // 别的段进度（语音识别 / 分离 / 翻译）说明
+                                // 已经不在复核阶段了。
+                                self.checking = None;
+                            }
+                        } else if segs.starts_with("复核完成") {
+                            self.checking = None;
+                        } else if segs.starts_with("开始复核") {
+                            // 复核刚开始：记下起点，进度还是 0。
+                            self.checking = Some((0, 1, Some(std::time::Instant::now())));
+                        } else {
+                            self.checking = None;
+                        }
                         self.seg_progress = segs;
                     }
                     // 第 2 步的日志里有本文件的语音时长（`VAD: 72 段 / 201.3s（占 67.1%）`）。
@@ -1759,6 +1931,9 @@ impl App {
                     }
                     self.cur_speech = 0.0;
                     self.eta_display = None; // 新文件：ETA 重新开始
+                    // ★ v1.40.9：新文件开跑，段进度必须归零（同 StageStart 的理由）。
+                    self.seg_progress.clear();
+                    self.checking = None;
                     if let Some(f) = self.files.get_mut(idx) {
                         f.state = "处理中".into();
                     }
@@ -1817,6 +1992,11 @@ impl App {
             }
         }
 
+        // ★ v1.40.8：预检期（还没开跑）也要推进进度条
+        if !self.running && self.prechecking {
+            self.recompute_progress();
+            self.progress = (self.progress_value / 100.0) as f32;
+        }
         if self.running {
             if let Some(t0) = self.started_at {
                 self.elapsed = t0.elapsed().as_secs();
@@ -2708,6 +2888,7 @@ impl eframe::App for App {
             match got {
                 Some(Ok(res)) => {
                     self.precheck_rx = None;
+                    self.precheck_done = None;
                     self.prechecking = false;
                     self.prechecked = true;
                     self.skip_note.clear();
@@ -2765,6 +2946,20 @@ impl eframe::App for App {
                     self.start();
                 }
                 _ => {
+                    // 还在扫：每 10 个文件往日志里打一条，让用户看到处理到哪了
+                    if let Some(d) = &self.precheck_done {
+                        let cur = d.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur > self.precheck_seen
+                            && (cur >= self.precheck_seen + 10 || cur == self.precheck_total)
+                        {
+                            self.precheck_seen = cur;
+                            let msg = format!(
+                                "[预检] 已检查 {cur}/{} 个文件…",
+                                self.precheck_total
+                            );
+                            self.push_log(msg);
+                        }
+                    }
                     // 还在扫：保证界面继续重绘，结果一到就能被取走
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
                 }
@@ -3218,6 +3413,58 @@ impl eframe::App for App {
                                             self.jpn_separate = !self.jpn_separate;
                                         }
                                     }
+                                    // ★ v1.40.8：人声复核开关（只对全量/精简有效）。
+                                    //
+                                    //   全量/精简的第 4 步在 whisper 转写完之后还有
+                                    //   一道「人声闸」：拿另一个独立引擎 Haas-ja 把
+                                    //   可疑段再听一遍，只听到拟声/空白的判为幻觉丢掉。
+                                    //   实测六素材幻觉 23 条压到 5 条，代价是每段多跑
+                                    //   一次识别（0.8~1 秒/段），长音频会明显变慢。
+                                    //
+                                    //   关掉 = 退回旧行为：只靠 VAD 边界 + whisper
+                                    //   自己的输出，快，但舔耳/接吻这类纯音效段更容易
+                                    //   留下「小穴 高潮了」这种假字幕。
+                                    //
+                                    //   兼容模式不给选（它本来就靠 Haas 转写，
+                                    //   不存在这道额外的闸）。
+                                    ui.add_space(6.0);
+                                    let can_gate = !matches!(self.mode, RunMode::Compat);
+                                    if wcheck_enabled(
+                                        ui,
+                                        self.human_gate && can_gate,
+                                        "人声复核（提高准确度）",
+                                        can_gate,
+                                    )
+                                    .clicked()
+                                        && can_gate
+                                    {
+                                        self.human_gate = !self.human_gate;
+                                        self.push_log(format!(
+                                            "[设置] 人声复核：{}",
+                                            if self.human_gate { "开" } else { "关" }
+                                        ));
+                                    }
+                                    // 说明只在【开启时】显示；关掉后这行收起来，
+                                    // 卡片不会留一截空描述（用户要求）。
+                                    // 兼容模式仍然显示它自己的那句——那里是
+                                    // 「为什么不能改」，属于必要信息，不是噪音。
+                                    if !can_gate {
+                                        ui.label(
+                                            RichText::new(
+                                                "仅适用于全量 / 精简模式。",
+                                            )
+                                            .size(11.0)
+                                            .color(INK3),
+                                        );
+                                    } else if self.human_gate {
+                                        ui.label(
+                                            RichText::new(
+                                                "更准确，但更慢。",
+                                            )
+                                            .size(11.0)
+                                            .color(INK3),
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(col_gap);
@@ -3477,15 +3724,25 @@ impl eframe::App for App {
                                                     //   用户以为那是个输入框（实测 m21322）。
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                                     if resp.clicked() {
-                                                        if self.running {
-                                                            // push_log 要 &mut self，而循环里还借着
-                                                            // self.files 的不可变借用 —— 先记下来，
-                                                            // 等循环结束再打日志。
-                                                            blocked_click = true;
-                                                        } else if ui.input(|inp| {
+                                                        // ★ v1.40.9：运行中也能切换「正在看哪个任务」。
+                                                        //
+                                                        //   原来运行中一律 blocked_click → 用户点了
+                                                        //   没反应、日志还回一句「等这一批跑完再改选中」
+                                                        //   （实测反馈 m28054：想在第 2 个文件跑的时候
+                                                        //   回头看第 1 个文件的实时预览，做不到）。
+                                                        //
+                                                        //   预览卡片读的是 files[i].preview —— 那是
+                                                        //   一路累积下来的，跟 sel_idx 无关，读到的是
+                                                        //   已经出过的字幕，随时看都安全。
+                                                        //   唯一要挡的是 Ctrl 多选（它服务于「移除
+                                                        //   选中」，而运行中本来就不许删文件）。
+                                                        let _ctrlm = ui.input(|inp| {
                                                             inp.modifiers.ctrl
                                                                 || inp.modifiers.command
-                                                        }) {
+                                                        });
+                                                        if self.running && _ctrlm {
+                                                            blocked_click = true;
+                                                        } else if _ctrlm {
                                                             // ★ v1.30.7：Ctrl+点 = 多选（给「移除选中」）
                                                             if is_sel {
                                                                 self.selected.remove(&i);
@@ -3505,7 +3762,7 @@ impl eframe::App for App {
                                                 }
                                                 if blocked_click {
                                                     self.push_log(
-                                                        "[列表] 正在处理中，等这一批跑完再改选中",
+                                                        "[列表] 运行中不能改多选（要删文件先点「停止」）；单击可以直接切换预览",
                                                     );
                                                 }
                                             });
@@ -3593,13 +3850,27 @@ impl eframe::App for App {
                         );
 
                         // ★ v1.30.7：预览卡片右上角挂「校对字幕」入口。
-                        //   只在「没在跑 && 有文件已完成」时可点 —— 翻译没结束
-                        //   就校对，改完的字幕会被后续写入覆盖掉。
-                        let pf_ready = !self.running
-                            && self
+                        //
+                        //   ★ v1.40.9：运行中也可以校对「已经跑完的那个文件」。
+                        //     原来的条件是 !self.running，于是 80 个任务批跑期间
+                        //     整块入口全程变灰（实测反馈 m28054）—— 用户想趁第 2 个
+                        //     文件在跑的时候，回头看第 1 个文件的字幕，做不到。
+                        //
+                        //     真正的约束不是「本批有没有跑完」，而是「你要校对的那个
+                        //     文件是不是已经写完」：写到一半的字幕被改掉会被后续
+                        //     写入覆盖。所以改成按【目标文件】判：
+                        //       · 有选中（sel_idx）→ 那个文件 state 含「完成」
+                        //       · 没选中          → 列表里任意一个已完成（选最后一个）
+                        //   这和 open_proofread() 的取目标规则一致，改完不会错位。
+                        let pf_target_done = match self.sel_idx {
+                            Some(i) => self
                                 .files
-                                .iter()
-                                .any(|f| f.state.contains("完成"));
+                                .get(i)
+                                .map(|f| f.state.contains("完成"))
+                                .unwrap_or(false),
+                            None => self.files.iter().any(|f| f.state.contains("完成")),
+                        };
+                        let pf_ready = pf_target_done;
                         let mut pf_clicked = false;
 
                         card_action(
@@ -3816,12 +4087,54 @@ impl eframe::App for App {
                             ui.label(RichText::new("当前动作").size(11.0).color(INK3));
                             // ★ v1.30.3：段进度放在最上面（比字幕行重要）——
                             //   用户最想知道「还要多久」，而不是「刚翻完哪句」。
-                            if self.running && !self.seg_progress.is_empty() {
+                            // ★ v1.40.8：预检期直接报「检查到第几个」
+                            if self.prechecking {
+                                let cur = self
+                                    .precheck_done
+                                    .as_ref()
+                                    .map(|d| d.load(std::sync::atomic::Ordering::Relaxed))
+                                    .unwrap_or(0);
                                 ui.add(
                                     Label::new(
-                                        RichText::new(&self.seg_progress)
-                                            .size(12.5)
-                                            .color(INK),
+                                        RichText::new(format!(
+                                            "检查自带字幕 {cur}/{} 个文件…",
+                                            self.precheck_total
+                                        ))
+                                        .size(12.5)
+                                        .color(INK),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(1.0);
+                            }
+                            if self.running && !self.seg_progress.is_empty() {
+                                // ★ v1.40.9：段进度前面带上「是哪一步的段进度」。
+                                //
+                                //   segs 是脚本自报的「本步处理到第几段」，但界面上
+                                //   只显示裸数字（「处理 7120/7150 段」），用户不知道
+                                //   这是第几步在数段、也不知道分母是解码窗口还是字幕条
+                                //   （实测 m28054 反馈「output 的描述不直观」）。
+                                //   加个前缀就清楚了。
+                                //
+                                //   例外：复核字幕那一类文案（pipeline 侧已经写成
+                                //   「复核字幕：第 k/N 条」/「开始复核…」/「复核完成…」）
+                                //   自带主语，再套前缀会变成「本步识别：复核字幕：…」。
+                                let _is_check = self.seg_progress.starts_with("复核")
+                                    || self.seg_progress.starts_with("开始复核");
+                                let _shown = if _is_check {
+                                    self.seg_progress.clone()
+                                } else {
+                                    let _what = match self.stage {
+                                        4 => "本步识别",
+                                        3 => "本步分离",
+                                        2 => "本步分析",
+                                        _ => "本步",
+                                    };
+                                    format!("{_what}：{}", self.seg_progress)
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(_shown).size(12.5).color(INK),
                                     )
                                     .truncate(),
                                 );

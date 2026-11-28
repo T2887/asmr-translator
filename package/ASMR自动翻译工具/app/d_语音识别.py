@@ -925,6 +925,39 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
         _LP_MIN = float(os.environ.get("ASMR_LP_MIN", "-2.5"))
         _prev_zh = ""          # 上一条中文（判「后一条是前一条的子串」）
         _prev_dur = 0.0
+        # ★ v1.40.8 流水线并行：whisper 每吐出一条 segment，立刻把那段音频交给
+        #   Haas（CPU）复核，whisper（GPU）继续解码，两边完全重叠。
+        #   之前是 whisper 全跑完才进 stabilize() 里并行跑 Haas，
+        #   2.1 小时素材实测第 4 步 1113 秒，其中 Haas 那段时间 CPU 满载而 GPU 空转。
+        _hear = None
+        _tap = None
+        _tap_done = None
+        if os.environ.get("ASMR_SPEECH_GATE", "").strip() != "0":
+            try:
+                from asr_engine import load_engine as _le
+                _hge, _hgn = _le()
+                if _hge is not None:
+                    def _hear(_p, _e=_hge):
+                        # 返回整个 dict（含 conf），人声闸用 conf 判「弱证据」
+                        return _e.transcribe_ex(_p)
+                    # ★ v1.40.9 修：这里原来写 whisper_split._auto_workers()，
+                    #   但整个文件只做过 `from whisper_split import xxx` 这种
+                    #   **局部名字**导入 —— 模块名 whisper_split 从来没绑进
+                    #   本文件的命名空间，于是这里必然抛
+                    #     NameError: name 'whisper_split' is not defined
+                    #   被下面的 except 吞掉后打印「[流水线] 未启用」，
+                    #   整条流水线并行静默失效（退回「whisper 全跑完再串行
+                    #   调 Haas」）。实测 80 任务第 2 个文件跑到第 4 步才暴露
+                    #   （m28060 截图）。改成就地导入模块本身。
+                    import whisper_split as _ws
+                    from whisper_split import open_seg_tap as _ost
+                    _tap, _tap_done = _ost(
+                        audio_path, _hear,
+                        workers=(int(os.environ.get("ASMR_TAP_WORKERS", "") or 0) or _ws._auto_workers()))
+                    print("  [流水线] Haas 复核与 whisper 解码并行启动", flush=True)
+            except Exception as _e:
+                print(f"  [流水线] 未启用（{type(_e).__name__}: {_e}）")
+                _tap, _tap_done = None, None
         for segment in segments:
             _seg_i += 1
             if _seg_i % _DIAG_PROGRESS_EVERY == 1:
@@ -1169,6 +1202,8 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
             #   会出现时间戳倒退。Rust 侧会加「识别中，顺序可能乱」的标记，
             #   定稿后再用 `sub` 重填一遍（见 write_srt 之前）。
             emit("subraw", f"{_a:.2f}", f"{_b:.2f}", text)
+            if _tap is not None:
+                _tap(_a, _b)
             # ★ v1.30.9：emit("sub") 不在这里发。
             #
             #   这里是 whisper 的【原始输出顺序】，后面还有 merge_segments
@@ -1274,24 +1309,75 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
         #   把它传给 stabilize 的 lowconf 参数，就能收到
         #   「留但可疑」的段，落盘给校对界面标橙。
         _lowconf = []
-        _hear = None
-        if os.environ.get("ASMR_SPEECH_GATE", "").strip() != "0":
+        # ★ v1.40.8：_hear / _tap 已经在 segment 循环之前建好了（流水线并行），
+        #   这里不再重复加载引擎。_hcache 走 _tap_done()，没启用的机器拿到的是空 dict。
+        _hfut = {}
+        if _tap_done is not None:
             try:
-                from asr_engine import load_engine
-                _ge, _gn = load_engine()          # 返回 (engine, note)
-                if _ge is None:
-                    print(f"  [人声闸] 跳过（{_gn}）")
-                else:
-                    def _hear(_p, _e=_ge):
-                        # ★ v1.40.7：返回整个 dict（含 conf），人声闸用 conf 判「弱证据」。
-                        #   旧的「只返回字符串」也兼容：gate_suspect 拿不到 conf 时按 1.0 处理。
-                        return _e.transcribe_ex(_p)   # 收文件路径，不是数组
+                _hfut = _tap_done()
+                print(f"  [流水线] Haas 复核完成 %d 段" % len(_hfut), flush=True)
             except Exception as _e:
-                print(f"  [人声闸] 跳过（{type(_e).__name__}: {_e}）")
+                print(f"  [流水线] 收尾失败（{type(_e).__name__}: {_e}）")
+                _hfut = {}
 
         if asr_rows:
             try:
                 from whisper_split import stabilize
+                # ★ v1.40.9：把「复核字幕」这个子阶段的进度报给界面。
+                #
+                #   第 4 步在 whisper 解码完之后还有一段活儿：拿 Haas-ja 把
+                #   可疑段再听一遍（1147 秒素材约 35 秒，2.1 小时素材约 2 分钟）。
+                #   这段时间 tqdm 已满格、但进程还没退，界面上什么都不动，
+                #   用户以为卡死（实测 m28054：卡片停在 100%、一个字不变）。
+                #   所以单独发一类事件，界面显示「复核字幕 x/N」，和 tqdm 的
+                #   「语音识别」区分开。
+                #
+                #   节流：Haas 预取每 5 段、逐条判每 10 段才发一条，避免刷屏。
+                #
+                #   ★ 两轮计数怎么合成一条单调曲线（实测踩过两次）：
+                #   prefetch 数「并行跑了几段 Haas 候选」，scan 数「逐条判到
+                #   第几条字幕」—— 两个分母都不一样（91 段 vs 94 条）。
+                #
+                #   踩坑①：照实报 → 界面看到 91/101 → 10/101 的**倒退**，
+                #          比数字不动更像出错。
+                #   踩坑②：加单调保护但是共用一个游标 → scan 轮的
+                #          10~90 全被 91 挡掉，于是界面卡在「91/101」整整
+                #          34.9 秒（实测这一轮就是），然后直接跳到 done。
+                #          **等于把「不动」挪了个位置，没解决问题。**
+                #
+                #   正解：把两轮映射到同一条 0~100% 上，各占一段权重。
+                #   prefetch 是耗时的主体（8 线程跑完所有 Haas 调用），
+                #   给它 0~90%；scan 是纯 Python 判据、几乎不耗时，
+                #   给它最后 10%（有未命中缓存的段才会在这里同步调 Haas）。
+                #   这样无论哪一轮，报出来的百分比都单调、且一直在动。
+                _check_total = len(asr_rows)
+                _sent = {"n": 0}
+
+                def _on_check(_phase, _done, _tot, _tot0=_check_total):
+                    if _phase == "start":
+                        print("  [复核] 开始复核已产生的字幕：用 Haas-ja 再听一遍"
+                              "可疑段（本步最慢的一段）", flush=True)
+                        emit("check", 0, _tot0, "start")
+                        _sent["n"] = 0
+                        return
+                    if _phase == "done":
+                        emit("check", _tot0, _tot0, "done")
+                        return
+                    # 把两轮各自的 (done/total) 折算成统一的占比，再乘回 _tot0，
+                    # 这样界面的分母永远是「字幕条数」，不用改解析。
+                    _r = (float(_done) / _tot) if _tot else 0.0
+                    _r = max(0.0, min(1.0, _r))
+                    if _phase == "prefetch":
+                        _frac = 0.9 * _r
+                    else:                      # scan
+                        _frac = 0.9 + 0.1 * _r
+                    _d = int(round(_frac * _tot0))
+                    _d = min(_d, _tot0)
+                    if _d <= _sent["n"]:
+                        return
+                    _sent["n"] = _d
+                    emit("check", _d, _tot0, _phase)
+
                 # ★ v1.40.5：人声闸优先走 encoder 分类头（model/voice_head.npz）。
                 #   拿不到 CT2 模型或权重的机器自动退回 _hear（Haas）。
                 _hm, _hp = None, None
@@ -1307,9 +1393,43 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
                                           audio_path,
                                           _hear, lowconf=_lowconf,
                                           head_model=_hm, head_path=_hp,
-                                          head_th=float(os.environ.get("ASMR_HEAD_TH", "0.30")))
+                                          head_th=float(os.environ.get("ASMR_HEAD_TH", "0.30")),
+                                          hfut=_hfut,
+                                          on_progress=_on_check)
             except Exception as _e:
                 print(f"  [稳定化] 跳过（{type(_e).__name__}: {_e}）")
+
+        # ★ v1.40.9：全量/精简模式也要读 fixes.txt（术语后处理表）。
+        #
+        #   fixex.txt 的说明书写着「三个模式都会读它」，但实际只有兼容模式
+        #   接上了（light_translate.py:1119 的 apply_fixes）。全量模式的
+        #   第 4 步从头到尾没有 import terms_fix —— 于是在 fixes.txt 里加
+        #   词条对全量模式【完全不生效】，用户加了也没反应。
+        #
+        #   实测现场（m28060）：whisper 把「キス」原样吐成英文 kiss，
+        #   字幕里出现 `kiss太不自觉了`。这类「日语外来语没翻」的问题
+        #   正是 fixes.txt 的用途，但表读不到，用户无从修。
+        #
+        #   顺序：放在 stabilize 之后、写盘之前 —— 此时文本已定稿，
+        #   替换结果就是最终字幕；放前面会被后续的拆行/折叠判据再处理一遍
+        #   （判据看的是 CJK 字数，英文词替换成中文会改变字数）。
+        if asr_rows:
+            try:
+                from terms_fix import load_fixes, apply_fixes
+                _fx = load_fixes(raw_stem)
+                if _fx:
+                    _n_fx = 0
+                    _rows2 = []
+                    for (_fa, _fb, _ft) in asr_rows:
+                        _t2 = apply_fixes(_ft, _fx)
+                        if _t2 != _ft:
+                            _n_fx += 1
+                        _rows2.append((_fa, _fb, _t2))
+                    asr_rows = _rows2
+                    if _n_fx:
+                        print(f"  [术语] fixes.txt 修正 {_n_fx} 条字幕", flush=True)
+            except Exception as _e:
+                print(f"  [术语] 跳过（{type(_e).__name__}: {_e}）")
 
         # ★ v1.30.9：定稿之后再发预览事件。
         #

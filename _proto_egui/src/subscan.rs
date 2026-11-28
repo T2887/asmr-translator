@@ -877,7 +877,76 @@ pub struct PrecheckResult {
 ///        字幕位于 93.5%~98.1%，放宽后 3 帧全部命中）
 ///      · 恢复「检出即跳过」，因为现在的判据在白床单（abf-207）和
 ///        贴底字幕（SONE-961）上都验证过了
-pub fn precheck(files: &[String]) -> PrecheckResult {
+/// 预检缓存：`data_dir/precheck_cache.tsv`，一行一个文件。
+///
+/// 列（制表符分隔）：`mtime秒 \t 字节数 \t 是否硬字幕(0/1) \t 内封字幕描述(可空) \t 路径`
+///
+/// ★ v1.40.8：预检要抽帧判硬字幕，2 小时的片子 16 帧约 10 秒，80 个文件
+///   串行 13 分钟。原来结论只在内存里，换 exe / 重启就全丢、从头再扫。
+///   这里按「路径 + mtime + 大小」缓存结论，文件没动就直接复用。
+fn cache_file() -> std::path::PathBuf {
+    std::path::Path::new(config::data_dir()).join("precheck_cache.tsv")
+}
+
+type CacheMap = std::collections::HashMap<String, (u64, u64, String, bool)>;
+
+fn load_cache() -> CacheMap {
+    let mut m = CacheMap::new();
+    let Ok(txt) = std::fs::read_to_string(cache_file()) else {
+        return m;
+    };
+    for line in txt.lines() {
+        let mut it = line.splitn(5, '\t');
+        let (Some(a), Some(b), Some(c), Some(d), Some(e)) = (
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+        ) else {
+            continue;
+        };
+        let (Ok(mt), Ok(sz)) = (a.parse::<u64>(), b.parse::<u64>()) else {
+            continue;
+        };
+        m.insert(e.to_string(), (mt, sz, d.to_string(), c == "1"));
+    }
+    m
+}
+
+fn save_cache(m: &CacheMap) {
+    let mut s = String::with_capacity(m.len() * 96);
+    for (k, (mt, sz, soft, warn)) in m {
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            mt,
+            sz,
+            if *warn { "1" } else { "0" },
+            soft,
+            k
+        ));
+    }
+    let _ = std::fs::write(cache_file(), s);
+}
+
+/// 文件的 (mtime 秒, 字节数)。取不到就等于「不能缓存」。
+fn file_stamp(p: &str) -> Option<(u64, u64)> {
+    let md = std::fs::metadata(p).ok()?;
+    let mt = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((mt, md.len()))
+}
+
+pub fn precheck(
+    files: &[String],
+    done: &std::sync::atomic::AtomicUsize,
+) -> PrecheckResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut out = PrecheckResult {
         skip: Vec::new(),
         warn: Vec::new(),
@@ -885,21 +954,111 @@ pub fn precheck(files: &[String]) -> PrecheckResult {
     let Some(tools) = tools() else {
         return out;
     };
-    for f in files {
-        let info = probe(tools, f);
-        if let Some(desc) = info.soft {
-            out.skip.push((f.clone(), format!("内封字幕 {desc}")));
-            continue;
-        }
-        if !info.has_video || info.duration <= 0.0 {
-            continue; // 纯音频没有画面可查
-        }
-        if hard_sub(tools, f, info.duration) {
-            // ★ v1.29.2：不再自己决定跳过，交给界面弹窗问用户。
-            out.warn
-                .push((f.clone(), "画面里疑似压了硬字幕".to_string()));
+
+    // ★ v1.40.8：并行扫。
+    //
+    //   每个文件要跑两次 ffmpeg：probe() 读元数据（几十毫秒），
+    //   hard_sub() 抽帧判硬字幕（2 小时的片子 1~3 秒）。80 个文件
+    //   串行就是 1~3 分钟，用户点了开始只能干等（m27761 报障）。
+    //
+    //   这里开 N 个线程各领一个文件。ffmpeg 是独立进程、不吃 GIL，
+    //   8 个并发在 16 核机器上实测能压到十几秒。
+    //   结果按原下标排序，保证 skip/warn 的顺序和串行版本一致。
+    let n = files.len();
+    if n == 0 {
+        return out;
+    }
+
+    // 先吃缓存：文件没动过就直接复用上次结论（不跑 ffmpeg）
+    let mut cache = load_cache();
+    let mut todo: Vec<usize> = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let hit = match (file_stamp(f), cache.get(f)) {
+            (Some((mt, sz)), Some((cmt, csz, soft, warn))) if mt == *cmt && sz == *csz => {
+                Some((soft.clone(), *warn))
+            }
+            _ => None,
+        };
+        match hit {
+            Some((soft, is_warn)) => {
+                done.fetch_add(1, Ordering::Relaxed);
+                if is_warn {
+                    out.warn.push((f.clone(), "画面里疑似压了硬字幕".to_string()));
+                } else if !soft.is_empty() {
+                    out.skip.push((f.clone(), format!("内封字幕 {soft}")));
+                }
+            }
+            None => todo.push(i),
         }
     }
+    if todo.is_empty() {
+        return out;
+    }
+
+    // ★ v1.40.8：留 2 个核给界面和 whisper。
+    //
+    //   原来 clamp(1, 8)，4 核 8 线程的机器会开满 8 个 ffmpeg 把 CPU 抢光，
+    //   界面掉帧、点不动。这里按「核数 - 2」再夹到 1~8：
+    //   16 线程 → 8、8 线程 → 6、4 线程 → 2、2 线程 → 1。
+    let cores = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4);
+    let workers = cores.saturating_sub(2).clamp(1, 8).min(n);
+
+    let next = AtomicUsize::new(0);
+    let hits: std::sync::Mutex<Vec<(usize, bool, String, String)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= todo.len() {
+                    break;
+                }
+                let i = todo[k];
+                let f = &files[i];
+                let info = probe(tools, f);
+                // 给界面一个「已检查 N/总数」的进度（v1.40.8）
+                done.fetch_add(1, Ordering::Relaxed);
+
+                if let Some(desc) = info.soft {
+                    hits.lock().unwrap().push((
+                        i,
+                        false,
+                        f.clone(),
+                        format!("内封字幕 {desc}"),
+                    ));
+                    continue;
+                }
+                if !info.has_video || info.duration <= 0.0 {
+                    continue; // 纯音频没有画面可查
+                }
+                if hard_sub(tools, f, info.duration) {
+                    // ★ v1.29.2：不再自己决定跳过，交给界面弹窗问用户。
+                    hits.lock()
+                        .unwrap()
+                        .push((i, true, f.clone(), "画面里疑似压了硬字幕".to_string()));
+                }
+            });
+        }
+    });
+
+    let mut v = hits.into_inner().unwrap_or_default();
+    v.sort_by_key(|(i, _, _, _)| *i);
+    for (i, is_warn, f, d) in v {
+        // 顺手更新缓存
+        if let Some((mt, sz)) = file_stamp(&files[i]) {
+            let soft = d.strip_prefix("内封字幕 ").unwrap_or("").to_string();
+            cache.insert(files[i].clone(), (mt, sz, soft, is_warn));
+        }
+        if is_warn {
+            out.warn.push((f, d));
+        } else {
+            out.skip.push((f, d));
+        }
+    }
+    save_cache(&cache);
     out
 }
 
@@ -1007,7 +1166,10 @@ mod tests {
                 return;
             }
         }
-        let res = precheck(&files);
+        let res = precheck(
+            &files,
+            &std::sync::atomic::AtomicUsize::new(0),
+        );
         println!("skip = {:?}", res.skip);
         println!("warn = {:?}", res.warn);
         assert!(

@@ -121,6 +121,25 @@ static JPN_SUB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// 两份字幕会同时被加载、可以随时切换。
 static JPN_SEPARATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 人声复核（Haas-ja 复查字幕）开关。默认【开】。
+///
+/// 背景：全量/精简模式第 4 步，whisper 把整段转写完之后，还有一道
+/// 「人声闸」—— 拿另一个独立引擎 Haas-ja 把可疑段再听一遍，只听到
+/// 拟声/空白的段判为幻觉丢弃。它明显提升字幕准确度（实测六素材幻觉
+/// 23 条压到 5 条），代价是每段要单独跑一次识别（0.8~1 秒/段）。
+///
+/// 关掉 → 退回旧行为：只靠 VAD 划分的边界 + whisper 自己的输出，
+/// 不做独立复核。快，但舔耳/接吻这类纯音效段更容易留下假字幕。
+///
+/// 子进程通过 ASMR_SPEECH_GATE 读到（"0" = 关，其它 = 开；
+/// 这是 d_语音识别.py 与 whisper_split.py 里既有的约定）。
+static SPEECH_GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// 设置是否用人声复核（子进程通过 ASMR_SPEECH_GATE 读到）。
+pub fn set_speech_gate(on: bool) {
+    SPEECH_GATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 设置是否生成日文字幕（子进程通过 ASMR_JPN_SUB 读到）。
 pub fn set_jpn_sub(on: bool) {
     JPN_SUB.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -345,6 +364,18 @@ pub fn run_script(
         .env(
             "ASMR_JPN_SEPARATE",
             if JPN_SEPARATE.load(std::sync::atomic::Ordering::Relaxed) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        // 是否用人声复核（见 SPEECH_GATE 的注释）。
+        // ★ 必须【每次都给值】：不给的话环境变量继承自父进程，
+        //   用户关掉之后可能还残留着上一轮的值。
+        //   "0" = 关（退回旧的纯 VAD 模式），"1" = 开（Haas-ja 复核）。
+        .env(
+            "ASMR_SPEECH_GATE",
+            if SPEECH_GATE.load(std::sync::atomic::Ordering::Relaxed) {
                 "1"
             } else {
                 "0"

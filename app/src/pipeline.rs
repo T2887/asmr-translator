@@ -1549,6 +1549,36 @@ pub fn run_stage(
                     }
                     return;
                 }
+                if kind == "check" {
+                    // ★ v1.40.9：复核字幕进度 check|done|total|phase
+                    //
+                    //   第 4 步 whisper 解码完之后还有一段活儿：拿 Haas-ja 把
+                    //   可疑段再听一遍（1147 秒素材约 35 秒，2.1 小时素材约
+                    //   2 分钟）。这段时间 tqdm 已经满格、进程还没退，界面
+                    //   一格数字不动 —— 用户以为卡死（实测 m28054）。
+                    //
+                    //   和其它用户说明：其它用户不知道这里在调另一个识别
+                    //   引擎复核，所以文案必须自己讲清楚「在复核已产生的字幕」。
+                    //   和兼容模式第 2 步（Haas 转写）的进度观感保持一致：
+                    //   同样是「第 k/N 段 · 已用时间」，只是活儿的名字不同。
+                    let d = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                    let t = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                    let ph = parts.next().unwrap_or("").trim().to_string();
+                    if let (Some(d), Some(t)) = (d, t) {
+                        let txt = if ph == "start" {
+                            format!("开始复核已产生的字幕（共 {t} 条）…")
+                        } else if ph == "done" {
+                            format!("复核完成：{t} 条字幕已整理")
+                        } else {
+                            let pct = d as f64 / t.max(1) as f64 * 100.0;
+                            format!("复核字幕：第 {d}/{t} 条（{pct:.0}%）")
+                        };
+                        if let Ok(mut v) = segs2.lock() {
+                            *v = txt;
+                        }
+                    }
+                    return;
+                }
                 if kind == "segs" {
                     // ★ v1.30.3：段进度 segs|done|total|段每分|剩余分
                     //   ★ 必须走【独立通道】—— 段进度每 20 段才输出一条，
@@ -1559,14 +1589,34 @@ pub fn run_stage(
                     let spm = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
                     let left = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
                     if let (Some(d), Some(t)) = (done, total) {
+                        // ★ v1.40.9：这行文案重写，原来的「处理 7150/7168 段
+                        //   （100%）· 518.1 段/分 · 剩约 0 分」有两处会误导：
+                        //
+                        //   ① 名词是「处理 N/M 段」，用户不知道段是什么、
+                        //      也不知道是第几步在数段（实测 m28054 反馈
+                        //      「output 的描述不直观，看不懂在干嘛」）。
+                        //      现在按阶段说人话：识别/分离/翻译 + 单位说明。
+                        //   ② 「剩约 0 分」最坏 —— 段数剩得少时它恒为 0，
+                        //      而实际后面还有整段收尾（人声复核、合并、写盘、
+                        //      改名），数字停在 0 分不动，看着像卡死。
+                        //      现在剩不到 1 分钟就说「即将完成」，并且点明
+                        //      这只是【本步】的剩余。
+                        let _pct = d as f64 / t.max(1) as f64 * 100.0;
+                        let _what = match stage {
+                            2 => "识别字幕",
+                            3 => "翻译字幕",
+                            4 => "语音识别",
+                            _ => "处理",
+                        };
+                        let _unit = if stage == 2 || stage == 4 { "段语音" } else { "句字幕" };
+                        let _tail = match left.unwrap_or(0) {
+                            0 => "即将完成本步".to_string(),
+                            n if n == 1 => "本步剩约 1 分钟".to_string(),
+                            n => format!("本步剩约 {n} 分钟"),
+                        };
                         let txt = format!(
-                            "{} {d}/{t} 段（{:.0}%）· {:.1} 段/分 · 剩约 {} 分",
-                            if stage == 2 { "识别" }
-                            else if stage == 3 { "翻译" }
-                            else { "处理" },
-                            d as f64 / t.max(1) as f64 * 100.0,
-                            spm.unwrap_or(0.0),
-                            left.unwrap_or(0)
+                            "{_what}：第 {d}/{t} {_unit}（{_pct:.0}%）· {:.1} {_unit}/分 · {_tail}",
+                            spm.unwrap_or(0.0)
                         );
                         if let Ok(mut v) = segs2.lock() {
                             *v = txt;
@@ -1693,14 +1743,15 @@ pub fn run_stage(
                         //   ready_marker 用来判活的），直接在解析 tqdm 的
                         //   地方顺手写进 segs 通道即可，不用改 Python。
                         if stage == 2 || stage == 3 {
+                            // ★ v1.40.9：这里原来只写「分析 3/17 项（18%）」，
+                            //   「项」是什么、这一步在干什么都没说（m28054）。
+                            //   补上这一步的实际动作和单位。
                             let pct = (cur / tot) * 100.0;
-                            let txt = format!(
-                                "{} {:.0}/{} 项（{:.0}%）",
-                                if stage == 2 { "分析" } else { "分离" },
-                                cur,
-                                tot as u64,
-                                pct
-                            );
+                            let txt = if stage == 2 {
+                                format!("人声检测：第 {cur:.0}/{tot} 个片段（{pct:.0}%）")
+                            } else {
+                                format!("人声分离：第 {cur:.0}/{tot} 个片段（{pct:.0}%）")
+                            };
                             if let Ok(mut v) = segs2.lock() {
                                 *v = txt;
                             }

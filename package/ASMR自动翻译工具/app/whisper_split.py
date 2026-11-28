@@ -562,13 +562,31 @@ def profile_rows(rows):
 #   loose  : 对话为主（几乎没有音效段），别乱删
 TIER_PARAMS = {
     "strict": {"min_dur": 1.2, "min_cps": 4.0, "max_uniq": 4},
-    "normal": {"min_dur": 1.8, "min_cps": 3.5, "max_uniq": 5},
+    # ★ v1.40.7：normal 档的 min_dur 由 1.8 降到 1.2（用户 m26963 拍板）。
+    #   18 部作品 / 701 条实测：1.8 → 误杀 6/652 = 0.92%、幻觉残留 10 条；
+    #   1.2 → 误杀 7/652 = 1.07%、幻觉残留 7 条。多误杀 1 条换掉 3 条幻觉，
+    #   符合「宁可误杀不可乱翻」。残留的短幻觉全是 0.8~1.4 秒段，1.8 时根本没进闸门。
+    "normal": {"min_dur": 1.2, "min_cps": 3.5, "max_uniq": 5},
     "loose":  {"min_dur": 2.5, "min_cps": 2.5, "max_uniq": 6},
 }
 
 
+def _auto_workers(cap=8):
+    """并行预取该开几个线程。
+
+    ★ v1.40.8：原来是写死的 8。4 核 8 线程的机器上开 8 个并发，
+    每个 Haas 内部还要 num_threads，合起来远超核数，界面会卡。
+    现在按「逻辑核数的一半，夹在 2~cap」给：16 线程 → 8、8 线程 → 4、
+    4 线程 → 2。ASMR_ASR_WORKERS / ASMR_TAP_WORKERS 环境变量仍可覆盖。
+    """
+    import os as _os
+    c = _os.cpu_count() or 4
+    return max(2, min(cap, c // 2))
+
+
 def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
-                 max_uniq=4, tmpdir=None, log=None, lowconf=None):
+                 max_uniq=4, tmpdir=None, log=None, lowconf=None, hfut=None,
+                 on_progress=None):
     """复核「长时段少字」的段，把纯幻觉 / 纯拟声的整段丢掉。
 
     rows     : [(start, end, text), ...]
@@ -577,6 +595,8 @@ def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
                本模块不 import asr_engine，保持「纯逻辑、无模型依赖」
     lowconf  : 可选 list；逃过闸门但复核文本仍然可疑的段会 append 进来。
                供 UI 标「低置信」用 —— 不删，只提示。
+    on_progress : 可选 callable(phase, done, total)，把复核进度报给界面。
+               phase 是 "prefetch"（并行预取）/ "scan"（逐条判）。
     返回     : (新 rows, 丢弃条数)
 
     ★ min_dur 从 6.0 → 3.5（v1.40.2）→ 2.0（v1.40.6，用户要求
@@ -646,7 +666,7 @@ def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
     except Exception:
         _time = None
     try:
-        _W = int(os.environ.get("ASMR_ASR_WORKERS", "8"))
+        _W = int(os.environ.get("ASMR_ASR_WORKERS", "") or _auto_workers())
     except Exception:
         _W = 8
     if asr_fn is not None and _W > 1:
@@ -658,6 +678,17 @@ def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
                 def _pf(_item):
                     _s, _e = _item
                     _key = (round(_s, 3), round(_e, 3))
+                    # ★ 流水线并行：whisper 解码时就已经把这些段的 Haas 提交出去了，
+                    #   这里绝大多数是直接取已完成的结果，等于零成本。
+                    if hfut:
+                        _v = hfut.get(_key)
+                        if _v is not None:
+                            try:
+                                #
+                                if _v is not None:
+                                    return (_key, _v)
+                            except Exception:
+                                pass
                     _i0 = max(0, int(round(_s * sr)))
                     _i1 = min(len(a), int(round(_e * sr)))
                     if _i1 - _i0 < sr // 4:
@@ -680,10 +711,20 @@ def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
                         return (_key, None)
 
                 _t0 = _time.time() if _time else 0.0
+                _n_done = 0
                 with _cf.ThreadPoolExecutor(max_workers=_W) as _ex:
                     for _k, _v in _ex.map(_pf, _cands):
+                        _n_done += 1
                         if _v is not None:
                             _hcache[_k] = _v
+                        # ★ v1.40.9：每 5 段报一次预取进度（含命中缓存的，
+                        #   因为对用户来说这就是「复核到第几段了」）。
+                        if on_progress is not None and (_n_done % 5 == 0
+                                                        or _n_done == len(_cands)):
+                            try:
+                                on_progress("prefetch", _n_done, len(_cands))
+                            except Exception:
+                                pass
                 if _time:
                     log("  [人声闸] 并行预取 %d 段（%d 线程）耗时 %.1f 秒"
                         % (len(_cands), _W, _time.time() - _t0))
@@ -691,7 +732,16 @@ def gate_suspect(rows, wav_path, asr_fn, min_cps=1.0, min_dur=1.2,
                 log("  [人声闸] 并行预取失败（退回串行：%s）" % _e)
                 _hcache = {}
     try:
+        _n_scan = 0
         for (s, e, t) in rows:
+            # ★ v1.40.9：逐条判也要报进度 —— 未命中预取缓存的段会在这里
+            #   同步调 Haas（约 0.85 秒/段），不报的话界面看着就是停住。
+            _n_scan += 1
+            if on_progress is not None and _n_scan % 10 == 0:
+                try:
+                    on_progress("scan", _n_scan, len(rows))
+                except Exception:
+                    pass
             dur = float(e) - float(s)
             n = cjk_count(t)
             # 极短碎片：split_long_rows 按字数比例切时间，末尾一小截会分到
@@ -986,7 +1036,8 @@ def drop_tail_words(rows, min_dur=2.0, log=None):
 
 
 def stabilize(rows, wav_path=None, asr_fn=None, lowconf=None, log=None,
-              head_model=None, head_path=None, head_th=0.95):
+              head_model=None, head_path=None, head_th=0.95, hfut=None,
+              on_progress=None):
     """把一条 whisper 原始输出过一遍稳定化。返回 (rows, stats)。
 
     rows     : [(start, end, text), ...]
@@ -995,6 +1046,12 @@ def stabilize(rows, wav_path=None, asr_fn=None, lowconf=None, log=None,
                给 None 人也声闸整步跳过。
     lowconf  : 可选 list，收集「留但可疑」的段，给校对界面标橙
     log      : 日志输出，默认 print
+    on_progress : 可选 callable(phase:str, done:int, total:int)，
+               把「复核字幕」这个子阶段的进度报给界面。
+               v1.40.9 新增 —— 第 4 步在 whisper 解码完之后还要拿 Haas-ja
+               把可疑段再听一遍（1147 秒素材约 35 秒，2.1 小时素材约 2 分钟），
+               这段时间 tqdm 已经满格、但进程还没退，界面上什么都不动，
+               用户以为卡死了（实测 m28054）。
     stats    : {"rep": 折了几条, "junk": 丢了几条, "ono": 丢了几条,
                 "gate": 丢了几段, "lowconf": 标了几段}
     """
@@ -1025,6 +1082,15 @@ def stabilize(rows, wav_path=None, asr_fn=None, lowconf=None, log=None,
     if _tier not in TIER_PARAMS:
         _tier = "normal"
     _tp = dict(TIER_PARAMS[_tier])
+    # ★ v1.40.7：单独覆盖 min_dur，方便做「短段要不要进闸门」的 A/B。
+    #   扩测 8 素材时残留的 3 条幻觉都是 0.8~1.4 秒的短段（normal 档 min_dur=1.8
+    #   让它们根本没进闸门）。ASMR_GATE_MIN_DUR=1.2 可单独降下来，不动其它档位参数。
+    _md = os.environ.get("ASMR_GATE_MIN_DUR", "").strip()
+    if _md:
+        try:
+            _tp["min_dur"] = float(_md)
+        except ValueError:
+            pass
     stats["tier"] = _tier
     stats["profile"] = _prof
     log("  [画像] %d 条 / 拟声行 %.0f%% / 超低密度 %.0f%% / 短碎片 %.0f%% "
@@ -1105,11 +1171,25 @@ def stabilize(rows, wav_path=None, asr_fn=None, lowconf=None, log=None,
         if not _by_head and asr_fn is not None:
             try:
                 n0 = len(rows)
+                # ★ v1.40.9：进闸门前先告诉界面「现在开始复核字幕」。
+                #   这一段在用户眼里是「whisper 明明跑完了，怎么还不动」，
+                #   必须明说是拿另一个识别引擎把可疑段再听一遍。
+                if on_progress is not None:
+                    try:
+                        on_progress("start", 0, len(rows))
+                    except Exception:
+                        pass
                 # log 必须传进去：不传的话 gate_suspect 内部的
                 # 「丢弃 a-b 秒（原因）」全部被静默，生产日志里只剩一行汇总，
                 # 排查误杀时根本不知道是哪条判据干的（实测踩过）。
                 rows, stats["gate"] = gate_suspect(
-                    rows, wav_path, asr_fn, lowconf=lowconf, log=log, **_tp)
+                    rows, wav_path, asr_fn, lowconf=lowconf, log=log,
+                    hfut=hfut, on_progress=on_progress, **_tp)
+                if on_progress is not None:
+                    try:
+                        on_progress("done", n0, n0)
+                    except Exception:
+                        pass
                 if stats["gate"]:
                     log(f"  [人声闸] 丢弃 {stats['gate']} 段纯音效/幻觉："
                         f"{n0} → {len(rows)} 条")
@@ -1283,6 +1363,94 @@ def gate_by_head(rows, wav_path, fw_model, head_path, th=0.95,
     if dropped and log:
         log("  [人声闸] 共丢弃 %d 段（分类头 th=%.2f）" % (dropped, th))
     return out, dropped
+
+
+
+def open_seg_tap(wav_path, asr_fn, workers=8, tmpdir=None):
+    """流水线并行的「段水龙头」：whisper 边解码，Haas 边复核。
+
+    返回 (tap, finish)：
+        tap(start, end)  —— 提交一段就立刻返回，不阻塞 whisper 解码
+        finish()         —— 等全部跑完，返回
+                            {(round(start,3), round(end,3)): (text, conf)}
+
+    finish() 的返回值直接传给 stabilize(..., hfut=...)。
+
+    ★ key 的写法必须和 gate_suspect 内部的 _hcache 完全一致
+      （`(round(_s, 3), round(_e, 3))`），否则一条都命中不了、会静默退化成串行。
+    """
+    import concurrent.futures as _cf
+    import shutil                     # ★ 必须在这里 import：whisper_split 顶层没有它，
+                                      #   漏了会让 finish() 抛 NameError，_hfut 变成空 dict，
+                                      #   于是 gate_suspect 又白跑一遍预取（实测 28 秒）。
+    import tempfile as _tf
+    import wave as _wv
+
+    import numpy as _np
+
+    real_tmp = tmpdir or _tf.mkdtemp(prefix="segtap_")
+    own_tmp = tmpdir is None
+
+    with _wv.open(wav_path, "rb") as _w:
+        _sr = _w.getframerate()
+        _nch = _w.getnchannels()
+        _sw = _w.getsampwidth()
+        _raw = _w.readframes(_w.getnframes())
+    if _sw != 2:
+        raise ValueError("只支持 16bit wav，%s 是 %d 字节样本" % (wav_path, _sw))
+    _arr = _np.frombuffer(_raw, dtype=_np.int16)
+    if _nch > 1:
+        _arr = _arr.reshape(-1, _nch).mean(axis=1).astype(_np.int16)
+
+    _pool = _cf.ThreadPoolExecutor(max_workers=int(workers) or _auto_workers())
+    _futs = {}
+
+    def _work(_s, _e):
+        _key = (round(_s, 3), round(_e, 3))
+        _i0 = max(0, int(round(_s * _sr)))
+        _i1 = min(len(_arr), int(round(_e * _sr)))
+        if _i1 - _i0 < _sr // 4:
+            return (_key, ((""), 1.0))
+        _pp = os.path.join(
+            real_tmp, "t_%d_%d.wav" % (int(_s * 1000), int(_e * 1000)))
+        try:
+            with _wv.open(_pp, "wb") as _o:
+                _o.setnchannels(1)
+                _o.setsampwidth(2)
+                _o.setframerate(_sr)
+                _o.writeframes(_arr[_i0:_i1].tobytes())
+            _rr = asr_fn(_pp)
+            if isinstance(_rr, dict):
+                return (_key, ((_rr.get("text") or "").strip(),
+                               float(_rr.get("conf") or 1.0)))
+            return (_key, ((_rr or "").strip(), 1.0))
+        except Exception:
+            return (_key, None)
+
+    def tap(start, end):
+        try:
+            _key = (round(float(start), 3), round(float(end), 3))
+            if _key in _futs:
+                return
+            _futs[_key] = _pool.submit(_work, float(start), float(end))
+        except Exception:
+            pass
+
+    def finish():
+        _out = {}
+        for _k, _f in list(_futs.items()):
+            try:
+                _v = _f.result()
+                if _v is not None and _v[1] is not None:
+                    _out[_v[0]] = _v[1]
+            except Exception:
+                pass
+        _pool.shutdown(wait=True)
+        if own_tmp:
+            shutil.rmtree(real_tmp, ignore_errors=True)
+        return _out
+
+    return tap, finish
 
 
 if __name__ == "__main__":

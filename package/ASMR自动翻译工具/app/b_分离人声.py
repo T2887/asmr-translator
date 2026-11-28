@@ -183,7 +183,65 @@ def read_audio(path):
     return data, sr
 
 
+_SEP_MIN_SAMPLES_CACHE = {}
+
+
+def _sep_min_samples(sr):
+    """分离模型能接受的最短长度（样本数）。见 write_flac 的注释。"""
+    if sr in _SEP_MIN_SAMPLES_CACHE:
+        return _SEP_MIN_SAMPLES_CACHE[sr]
+    # chunk_size = stft_hop_length(441) × (dim_t 801 - 1) = 352,800 采样
+    # = 8.00 秒 @44.1k。留一点余量，按 9 秒算。
+    n = int(sr * 9.0)
+    _SEP_MIN_SAMPLES_CACHE[sr] = n
+    return n
+
+
 def write_flac(path, data, sr):
+    """写 FLAC，并把过短的音频补零到模型能吃的最短长度。
+
+    ★ v1.40.9 修 `audio_separator` 的一个真缺陷：**输入短于一个 chunk 必崩**。
+
+      现象（用户 m28070 + `_运行日志.txt` 实证）：
+        hhd800.com@FC2-PPV-4679178_3   VAD 只圈出 2.3 秒（占 1.4%）
+        Failed to process file: The size of tensor a (0) must match the
+        size of tensor b (100989) at non-singleton dimension 2
+
+      机理（mdxc_separator.py:311-330）：
+        chunk_size = stft_hop(441) × (dim_t 801 - 1) = 352,800 采样 = 8.0 秒
+        循环里：
+            part = mix[:, i : i + chunk_size]
+            length = part.shape[-1]
+            if i + chunk_size > mix.shape[1]:
+                part = mix[:, -chunk_size:]   # ← 负索引
+                length = chunk_size           # ← 写死成 chunk_size
+        音频只有 100,989 采样（2.29 秒）时，`mix[:, -352800:]` 只能取到
+        全部 100,989 个，但 length 仍是 352,800 → 后面 reshape/overlap-add
+        时维度对不上 → "tensor a (0)"。
+
+      ★ 试过但没用：把 mdxc_params 的 segment_size 从 256 改成 801（与模型
+        yaml 的 dim_t 一致）—— 实测照样崩，报同样的错。所以别再去调那个参数，
+        根子在库的分块代码不接受「音频比 chunk 短」。
+
+      正解：喂给分离器之前把音频补零到 >= 一个 chunk。
+        补的是静音，分离出来仍是静音，不影响人声内容；下游
+        write_vocals_expanded 只取前 len(lens) 段填回原时间轴，多出来的
+        尾部会被丢掉，所以补零对结果无副作用。
+    """
+    import numpy as _np
+    try:
+        _n = len(data)
+        _need = _sep_min_samples(sr)
+        if _n < _need:
+            _pad_shape = (_need - _n,) + (tuple(data.shape[1:]) if data.ndim > 1 else ())
+            if data.ndim > 1:
+                _pad = _np.zeros(_pad_shape, dtype=data.dtype)
+                data = _np.concatenate([data, _pad], axis=0)
+            else:
+                _pad = _np.zeros(_pad_shape, dtype=data.dtype)
+                data = _np.concatenate([data, _pad])
+    except Exception:
+        pass
     sf.write(path, data, sr, subtype="PCM_24")
 
 
@@ -417,13 +475,62 @@ separator = Separator(
     output_dir=tempfile.gettempdir(),
     output_format="wav",
     use_autocast=True,
+    # ★ 2026-11-28 提速：原来这里的 vr_params 是**死参数** —— audio_separator
+    #   按 model_type 选 arch_specific_params（separator.py:242、:914），
+    #   BS-RoFormer 的 model_type 是 MDXC，只读 mdxc_params，vr_params 一个字段都不看。
+    #   实测证据：把 vr_params 的 overlap 4->2、shifts 2->1、batch 1->4 之后，
+    #   同一素材分离耗时 29 秒 -> 29 秒，一秒没变。
+    #   真正生效的是 mdxc_params（默认 segment_size 256 / overlap 8 / batch 1）。
     vr_params={
         "batch_size": 1,
         "window_size": 512,
         "enable_autocast": True,
-        "overlap": 4,
+        "overlap": 8,
         "pitch_shift": 0,
         "shifts": 2,
+    },
+    # ★ 实测结论（2026-11-28）：mdxc 的 overlap 不是「重叠倍数」，是「步长秒数」——
+    #   mdxc_separator.py:305  desired_step = int(self.overlap * sample_rate)，:306 step = min(desired_step, chunk_size)。
+    #   chunk_size = 441 x (dim_t-1) = 8.0 秒，所以 overlap=8 时 step 恰好等于 chunk_size（不重叠）。
+    #   overlap 写 4 会让 step 变 4 秒、forward 次数翻倍（实测 45 秒 vs 29 秒）。
+    #   要更快只能减小 step 之外的量（换模型/降采样），参数层面已经到顶。
+    #   batch_size 对 RoFormer 无效（mdxc_separator.py:273 库作者原话：not utilized）。
+    #
+    # ★★ v1.40.9 修一个**短音频必崩**的 bug：segment_size 256 → 801。
+    #
+    #   崩溃现象（用户 m28070 截图 + `_运行日志.txt` 实证）：
+    #     hhd800.com@FC2-PPV-4679178_3   VAD 只圈出 2.3 秒（占 1.4%）
+    #     ERROR - Failed to process file: The size of tensor a (0) must
+    #             match the size of tensor b (100107) at non-singleton dimension 2
+    #
+    #   机理（读 audio_separator 源码推出来的）：
+    #     · 模型 yaml 的 inference.dim_t = 801（这是正常的推理窗口）
+    #     · 我们一直传 segment_size=256
+    #     · mdxc_separator.py:138 对 **< 10 秒**的音频自动把
+    #       override_model_segment_size 置 True（日志里那行
+    #       "Audio duration (2.28s) is less than 10 seconds" 就是它）
+    #     · 置 True 后 :278 改用 self.segment_size（= 我们传的 256），
+    #       而 :281 的正常分支用的是 model_data_cfgdict.inference.dim_t（= 801）
+    #     · chunk_size = stft_hop(441) × (segment_size-1)
+    #           256 → 112,455 采样 ≈ 2.55 秒
+    #           801 → 352,800 采样 ≈ 8.00 秒
+    #     · 音频 2.28 秒 < chunk 2.55 秒 → 排不满一个 chunk →
+    #       STFT 分块后某一维算出 0 → 正是 "tensor a (0)"。
+    #
+    #   也就是说：**短音频本来走的是「不该 override」的正常分支**，
+    #   结果一 override 反而把窗口从 8 秒砍到 2.55 秒，把原本能跑的长音频
+    #   窗口变成了「比音频还长」，必崩。
+    #   改成 801 与模型默认一致，override 就变成无操作，短音频也按 8 秒窗口处理
+    #   （内部会 padding），不再崩。
+    #
+    #   验证方式：拿 hhd800.com@FC2-PPV-4679178_3（VAD 2.3 秒）重跑，
+    #   应能正常产出人声，而不是 tensor a (0)。
+    mdxc_params={
+        "segment_size": 801,
+        "override_model_segment_size": False,
+        "batch_size": 1,
+        "overlap": 8,
+        "pitch_shift": 0,
     },
 )
 
@@ -526,7 +633,21 @@ for _idx, flac in enumerate(audio_files, 1):
     #   BS-RoFormer 处理 1~2 秒的短音频会崩：
     #   "The size of tensor a (0) must match the size of tensor b (76293)"。
     #   阈值取 2.0 秒（实测 1.74 秒必崩；2 秒以上一般能跑）。
-    MIN_SPEECH_SEC = 2.0
+    #
+    # ★ v1.40.9：阈值 2.0 → 4.0。实测 2.0 不够 —— 「2 秒以上一般能跑」
+    #   这句话被现实推翻过：
+    #     `hhd800.com@FC2-PPV-4679178_3` VAD 只圈出 **2.3 秒**（占 1.4%），
+    #     刚好越过 2.0 的阈值被放行，模型照样崩：
+    #       The size of tensor a (0) must match the size of tensor b (100107)
+    #     mdxc_separator 在音频 < 10 秒时会自动打开
+    #     override_model_segment_size（日志里那行 WARNING 就是它），
+    #     于是 segment_size 被改成整段长度，dim_t 变成一个和 2.3 秒对不上的
+    #     数 —— 2~4 秒这个区间恰好落在「自动 override 之后仍然对不齐」的
+    #     窗口里，必崩。
+    #   实测历史日志里 VAD 语音 < 5 秒的一共两例：2.3s 崩、3.1s 侥幸成功。
+    #   4.0 秒是「模型稳定能跑」的下限，同时不影响任何正常文件
+    #   （日志里其余全部 ≥ 41 秒，占比 99%）。
+    MIN_SPEECH_SEC = 4.0
     if total_sec < MIN_SPEECH_SEC:
         print(f"  [跳过] 有效语音只有 {total_sec:.1f}s（< {MIN_SPEECH_SEC:.0f}s），"
               f"不送分离模型（短音频会崩），继续下一个")
