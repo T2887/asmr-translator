@@ -9,14 +9,17 @@ Windows 桌面程序：**Rust + egui**（界面，自绘）+ **Python**（AI 推
 
 ---
 
+> **最新 v1.7**：字幕改成**按词级断句**——超过 8 秒的长字幕几乎清零，每行 1.7~2.8 秒；碎句自动合并；翻译按块走（同质量快 38%~82%，坏 JSON 逐对修复，失败行保留日文原文）；进度按真实段数上报。
+> 安装包与校验值以 [Releases](../../releases) 页面为准。
+
 ## 下载安装（普通使用者看这里）
 
-程序分**两个包**，两个都要下、都要装 —— 这样升级主程序时只需要重下 131 MB，而不是 6.7 GB。
+程序分**两个包**，两个都要下、都要装 —— 这样升级主程序时只需要重下约 60 MB，而不是 6 GB。
 
 | 包 | 内容 | 大小 | 下载 |
 |---|---|---|---|
-| **主程序安装包** | 程序本体 + 界面 + llama.cpp | **131 MB** | 👉 [Releases](../../releases) 的 Assets，或百度 / 夸克网盘（链接见 [Release 说明](docs/RELEASE.md)） |
-| **运行环境**（安装包分卷或 zip） | Python 环境 + 全部模型权重 | **6.7 GB** | 百度网盘 / 夸克网盘（链接见 [Release 说明](docs/RELEASE.md)） |
+| **主程序安装包** | 程序本体 + 界面 + llama.cpp | **≈60 MB** | 👉 [Releases](../../releases) 的 Assets，或百度 / 夸克网盘（链接见 [Release 说明](docs/RELEASE.md)） |
+| **运行环境**（安装包分卷或 zip） | Python 环境 + 全部模型权重 | **≈6.0 GB** | 百度网盘 / 夸克网盘（链接见 [Release 说明](docs/RELEASE.md)） |
 
 两个包都装到 `C:\Program Files\ASMR自动翻译工具`（安装时会弹一次管理员授权）。
 日志和中间文件在 `%LOCALAPPDATA%\ASMR自动翻译工具\`，字幕仍旧直接生成在视频旁边。
@@ -292,7 +295,7 @@ cargo build --release
 
 ### 5. 打包
 
-用 Inno Setup 编译 `package/_candidate/b1_main.iss`，产物约 131 MB。
+用 Inno Setup 编译 `package/_candidate/b1_main.iss`，产物约 60 MB。
 
 ---
 
