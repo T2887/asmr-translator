@@ -9,14 +9,6 @@
     "size_mb": 365,
     "notes": "这是 v1.25 及更早版本运行环境包的升级补丁：补上 Haas-ja 日语识别模型（459 MB）和 sherpa-onnx 运行库。装之前请先退出程序。\n如果装的是 v1.30.0 或更新的全新环境包，则不需要这个补丁。"
   },
-
-  "model_pack": {
-    "version": "1.5.1",
-    "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.7/ASMR-ModelPack_v1.5.1.exe",
-    "size_mb": 3300,
-    "sha256": "6a2fa80056562aec6806a89cb412a08320ab37537ce5e259d6b80ca2e974ddd7",
-    "notes": "翻译模型更新包（Gemma-4-E2B 微调版，3.4 GB，自动分卷下载后静默安装）。\n只有用旧版运行环境包（V1.5 及更早）的用户才需要；装 V1.5.1 环境包的用户不需要。\n装之前请先退出程序。"
-  },
   "mirrors": [
     {
       "name": "百度网盘",
