@@ -7,6 +7,59 @@ import subprocess
 from settings import config
 from events import emit
 
+# ── C1 结构化进度（@@PJ@@）────────────────────────────────────
+# 只【额外】打印一行机读进度，不改动任何现有 stdout/stderr 行、退出码与产物。
+# 开关 ASMR_PROGRESS_JSON（默认 1）；pct 单调不减；同一进程每 2 秒最多一行。
+import json as _pj_json
+import time as _pj_time
+
+_PJ_ENABLED = os.environ.get("ASMR_PROGRESS_JSON", "1").strip().lower() \
+    not in ("0", "false", "off", "no", "")
+_PJ_T0 = _pj_time.time()
+_PJ_EST = float(os.environ.get("ASMR_PROGRESS_EST", "0") or 0)
+_PJ_LAST_T = 0.0
+_PJ_LAST_PCT = -1.0
+
+
+def _pj(stage, cur, total, msg="", pct=None, force=False, min_interval=2.0):
+    global _PJ_LAST_T, _PJ_LAST_PCT
+    if not _PJ_ENABLED:
+        return
+    _now = _pj_time.time()
+    if (not force) and (_now - _PJ_LAST_T) < min_interval:
+        return
+    try:
+        _cur = int(cur)
+        _tot = int(total)
+    except Exception:
+        return
+    if pct is None:
+        if _tot > 0:
+            pct = _cur / _tot * 100.0
+        else:
+            _el = _now - _PJ_T0
+            pct = min(99.0, _el / _PJ_EST * 100.0) if _PJ_EST > 0 else 0.0
+    try:
+        pct = float(pct)
+    except Exception:
+        pct = 0.0
+    if pct < _PJ_LAST_PCT:
+        pct = _PJ_LAST_PCT
+    if pct > 100.0:
+        pct = 100.0
+    if pct < 0.0:
+        pct = 0.0
+    _PJ_LAST_T = _now
+    _PJ_LAST_PCT = pct
+    try:
+        _line = _pj_json.dumps(
+            {"stage": stage, "cur": _cur, "total": _tot,
+             "pct": round(pct, 1), "msg": msg},
+            ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return
+    print("@@PJ@@ " + _line, flush=True)
+
 # ★ 优化：ffmpeg 装过就别再装。
 #   原来每次都跑 `python -m ffmpeg_downloader install`，实测 0.56 秒/次，
 #   三个脚本加起来 1.7 秒纯属白跑（而且它会联网检查更新）。
@@ -95,8 +148,10 @@ if not files:
 
 emit("stage", "start", 1)
 _total = len(files)
+_pj("a", 0, _total, "开始", force=True)
 for _idx, file_path in enumerate(files, 1):
     emit("file", _idx, _total, Path(file_path).name)
+    _pj("a", _idx - 1, _total, Path(file_path).name)
     src = Path(file_path)
 
     # ★ 关键改动：flac 一律输出到 0pre，【不写在源文件旁边】。
@@ -123,4 +178,5 @@ for _idx, file_path in enumerate(files, 1):
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 emit("stage", "done", 1)
+_pj("a", _total, _total, "全部完成", force=True)
 print("全部处理完成")

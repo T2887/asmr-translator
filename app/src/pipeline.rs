@@ -59,6 +59,10 @@ pub enum RunMode {
     Full,
     Lite,
     Compat,
+    /// ★ v1.40.9：云端模式 —— 兼容模式的流水线，但翻译走外部
+    /// OpenAI 兼容端点（云端 API，或用户自己起的本地大模型）。
+    /// 本地 1.8B 模型不启动，全程不占显存，老机器也能用。
+    Cloud,
 }
 
 /// 兼容模式的流水线：SenseVoice 转写 + 内置 llama.cpp 翻译
@@ -79,7 +83,8 @@ pub const STAGES_COMPAT: [(usize, &str, &str); 4] = [
 /// 按模式取阶段表。
 pub fn stages(mode: RunMode) -> &'static [(usize, &'static str, &'static str)] {
     match mode {
-        RunMode::Compat => &STAGES_COMPAT,
+        // 云端模式和兼容模式共用同一套四步（区别只在第 3 步走不走远程）。
+        RunMode::Compat | RunMode::Cloud => &STAGES_COMPAT,
         _ => &STAGES,
     }
 }
@@ -1419,7 +1424,7 @@ fn is_meaningful_line(line: &str) -> bool {
 ///   c 阶段（pyannote VAD）没有 tqdm，保留它自己的标志。
 pub fn ready_marker(mode: RunMode, stage: usize) -> &'static str {
     match mode {
-        RunMode::Compat => match stage {
+        RunMode::Compat | RunMode::Cloud => match stage {
             2 => "处理:",
             3 => "翻译:",
             _ => "",

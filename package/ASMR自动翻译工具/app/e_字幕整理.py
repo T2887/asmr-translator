@@ -26,6 +26,9 @@
   python e_字幕整理.py --batch D:\\字幕目录 # 批量修旧字幕（保守模式，默认只报告）
   python e_字幕整理.py --batch D:\\字幕目录 --write   # 真正覆盖写回
 
+  ASMR_ASS=1 ...                          # 写回 SRT 后另存同名 .ass（D1，默认关）
+  ... --ass D:\\out\\x.ass                   # 单文件时显式指定 ASS 输出路径
+
 【参数（按实测语速校准）】
 
   · high = 0.90 秒/字 + 0.8 秒 —— 慢语速上限。实测正常字幕语速
@@ -36,6 +39,7 @@
 """
 
 import glob
+import io
 import os
 import re
 import sys
@@ -259,8 +263,141 @@ def _max_dur(rows):
     return max((b - a for a, b, _ in rows), default=0.0)
 
 
+# ── ASS 另存（D1，2026-12-10）──────────────────────────────
+#
+# 开关 ASMR_ASS（默认 0）：整理并写回 SRT 之后，在同目录另存同名 .ass，
+# 方便用播放器直接看带样式的字幕。默认关闭，现网行为不变。
+# 时间格式 h:mm:ss.cc —— ASS 只有厘秒精度，这里从毫秒【截断】到厘秒
+# （不四舍五入），所以与 SRT 逐条对齐的误差是 0~9ms，必定 ≤10ms。
+ASS_ON = os.environ.get("ASMR_ASS", "0").strip() == "1"
+
+# (Name, Fontsize, PrimaryColour, Bold, Italic, Alignment, Outline, Shadow, MarginV)
+_ASS_STYLES = (
+    ("Default", 48, "&H00FFFFFF", 0, 0, 2, 2, 1, 30),
+    ("Italic", 44, "&H00E8E8E8", 0, -1, 2, 2, 1, 30),
+    ("备注", 36, "&H0090D0FF", 0, 0, 8, 1, 1, 20),
+)
+
+_ASS_HEADER = """[Script Info]
+; 由 e_字幕整理.py 生成（ASMR_ASS=1）
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.601
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+"""
+
+_ASS_PUNCT = "，。！？；：、…—,.!?;:）)】」』》"
+
+
+def _ass_cs(sec):
+    """秒 → 厘秒总数（先取整到毫秒，再截断到厘秒，不四舍五入）。"""
+    if sec < 0:
+        sec = 0.0
+    return int(round(sec * 1000)) // 10
+
+
+def _ass_time(sec):
+    """秒 → ASS 时间 h:mm:ss.cc（小时不补零）。"""
+    cs = _ass_cs(sec)
+    h = cs // 360000
+    m = (cs % 360000) // 6000
+    s = (cs % 6000) // 100
+    return "%d:%02d:%02d.%02d" % (h, m, s, cs % 100)
+
+
+def _ass_wrap(text, limit=20):
+    """中文正文不硬换行；超过 limit 字才在标点处断（整段无标点才硬切）。"""
+    t = (text or "").strip()
+    if not t:
+        return []
+    if len(t.replace(" ", "")) <= limit:
+        return [t]
+    lines, cur = [], ""
+    for ch in t:
+        cur += ch
+        if len(cur.replace(" ", "")) < limit:
+            continue
+        cut = -1
+        for i in range(len(cur) - 1, -1, -1):
+            if cur[i] in _ASS_PUNCT:
+                cut = i
+                break
+        # 标点太靠前（切出来太短）就等下一个标点，实在没有才硬切
+        if cut >= 0 and cut >= len(cur) // 3:
+            lines.append(cur[:cut + 1])
+            cur = cur[cut + 1:]
+        else:
+            lines.append(cur)
+            cur = ""
+    if cur.strip():
+        lines.append(cur)
+    # 尾行只剩一个标点时并回上一行，避免单标点独占一行
+    if len(lines) >= 2 and len(lines[-1].replace(" ", "")) <= 1:
+        lines[-2] += lines[-1]
+        lines.pop()
+    return lines
+
+
+def _ass_style_for(text):
+    """括号补充/拟声 → Italic；「注：」「※」「备注」开头 → 备注；其余 Default。"""
+    t = (text or "").strip()
+    if not t:
+        return "Default"
+    if t[0] in "（(【[":
+        return "Italic"
+    if t.startswith("注") or t.startswith("※") or t.startswith("备注"):
+        return "备注"
+    return "Default"
+
+
+def _ass_escape(t):
+    """ASS 文本转义：{} 会开覆写块 → 全角；换行 → \\N。"""
+    t = (t or "").replace("{", "｛").replace("}", "｝")
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    return t.replace("\n", "\\N")
+
+
+def write_ass(path, rows):
+    """写 ASS（V4+ Styles 三样式：Default / Italic / 备注）。
+
+    时间直接从秒截断到厘秒，与 write_srt 用的毫秒同源，逐条误差 ≤9ms。
+    """
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            pass
+    # 带 BOM：Windows 播放器（VSFilter/PotPlayer）对无 BOM 的 UTF-8 中文
+    # 常按 ANSI 解码成乱码；libass 与 pysubs2 都能正确跳过 BOM。
+    with io.open(path, "w", encoding="utf-8-sig", newline="\n") as f:
+        f.write(_ASS_HEADER)
+        for name, size, colour, bold, italic, align, outline, shadow, mv in _ASS_STYLES:
+            f.write(
+                "Style: %s,Microsoft YaHei,%d,%s,&H000000FF,&H00000000,&H80000000,"
+                "%d,%d,0,0,100,100,0,0,1,%d,%d,%d,30,30,%d,1\n"
+                % (name, size, colour, bold, italic, outline, shadow, align, mv))
+        f.write("\n[Events]\n")
+        f.write("Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+                "MarginV, Effect, Text\n")
+        for a, b, text in rows:
+            t = (text or "").strip()
+            if not t:
+                continue
+            if b < a:
+                b = a
+            body = "\\N".join(_ass_escape(x) for x in _ass_wrap(t))
+            f.write("Dialogue: 0,%s,%s,%s,,0,0,0,,%s\n"
+                    % (_ass_time(a), _ass_time(b), _ass_style_for(t), body))
+
+
 def _process_one(path, vad_segs, write, tag="", with_sub_events=True,
-                 relax=1.0, out_dir=None):
+                 relax=1.0, out_dir=None, ass_out=None):
     rows = read_srt(path)
     if not rows:
         print(f"  [跳过] {os.path.basename(path)}：空字幕")
@@ -297,10 +434,19 @@ def _process_one(path, vad_segs, write, tag="", with_sub_events=True,
         tmp = target + ".tmp"
         write_srt(tmp, out)
         os.replace(tmp, target)
+        # D1：整理完 SRT 后另存同名 .ass（ASMR_ASS=1，或命令行 --ass 指定）
+        if ASS_ON or ass_out:
+            target_ass = ass_out or (os.path.splitext(target)[0] + ".ass")
+            try:
+                write_ass(target_ass, out)
+                print(f"  [ASS] {os.path.basename(target_ass)}：{len(out)} 条")
+            except Exception as e:
+                # ASS 只是附加产物，失败不能把已经写好的 SRT 也废掉
+                print(f"  [ASS 失败] {os.path.basename(target_ass)}：{e}")
     return (len(rows), shrunk, before, after, _max_dur(rows), _max_dur(out))
 
 
-def pipeline_main(write, relax=1.0):
+def pipeline_main(write, relax=1.0, ass_out=None):
     """流水线模式：整理 3asr 下的所有 srt，VAD 段从 2vad 取。"""
     # ★ 延迟导入 settings：它顶部会 import torch（2~3 秒 + 几百 MB）。
     #   批量修旧字幕（--batch）根本不需要它，别为了一条命令去加载 torch。
@@ -314,6 +460,10 @@ def pipeline_main(write, relax=1.0):
         # 非 0 退出码：没有字幕 = 这一步没做成，不能让界面以为成功
         sys.exit(1)
 
+    # --ass <path> 只对单文件有意义；多文件仍按各自同名 .ass 落盘
+    if len(files) != 1:
+        ass_out = None
+
     emit("stage", "start", "tidy")
     total = len(files)
     agg = []
@@ -323,7 +473,7 @@ def pipeline_main(write, relax=1.0):
         if not vad:
             print(f"  [注意] {os.path.basename(path)}：没有找到 VAD 段，"
                   f"只按字速上限整理（保守模式）")
-        r = _process_one(path, vad, write, relax=relax)
+        r = _process_one(path, vad, write, relax=relax, ass_out=ass_out)
         if r:
             agg.append(r)
 
@@ -331,7 +481,7 @@ def pipeline_main(write, relax=1.0):
     emit("stage", "done", "tidy")
 
 
-def batch_main(root, write, relax=2.0, out_dir=None):
+def batch_main(root, write, relax=2.0, out_dir=None, ass_out=None):
     """批量模式：递归修旧 .chs.srt。没有 VAD 段，只用字速上限 + 不重叠。
 
     默认 relax=2.0 —— 批量模式没有 VAD 边界，只能靠字速；
@@ -346,13 +496,17 @@ def batch_main(root, write, relax=2.0, out_dir=None):
         print(f"在 {root} 下没有找到 *.chs.srt")
         sys.exit(1)
 
+    # --ass <path> 只对单文件有意义；多文件仍按各自同名 .ass 落盘
+    if len(paths) != 1:
+        ass_out = None
+
     print(f"批量模式：{len(paths)} 个文件，宽容系数 {relax:.1f}，"
           f"{'写回' if write else '只报告（加 --write 才写盘）'}")
     agg = []
     for idx, path in enumerate(paths, 1):
         emit("file", idx, len(paths), os.path.basename(path))
         r = _process_one(path, [], write, with_sub_events=False,
-                         relax=relax, out_dir=out_dir)
+                         relax=relax, out_dir=out_dir, ass_out=ass_out)
         if r:
             agg.append(r)
     _summary(agg, write)
@@ -399,14 +553,16 @@ def main():
         relax = 1.0
 
     out_dir = _opt("--out")
+    ass_out = _opt("--ass")
 
     if "--batch" in argv:
         root = _opt("--batch") or "."
         # 批量模式默认 2.0：没有 VAD 边界，只能靠字速，必须更宽容。
         batch_main(root, (write or bool(out_dir)) and not dry,
-                   relax if _opt("--relax") is not None else 2.0, out_dir)
+                   relax if _opt("--relax") is not None else 2.0, out_dir,
+                   ass_out)
     else:
-        pipeline_main(not dry, relax)
+        pipeline_main(not dry, relax, ass_out)
 
 
 if __name__ == "__main__":

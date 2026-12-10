@@ -40,6 +40,59 @@ from audio_separator.separator import Separator
 from settings import config
 from events import emit
 
+# ── C1 结构化进度（@@PJ@@）────────────────────────────────────
+# 只【额外】打印一行机读进度，不改动任何现有 stdout/stderr 行、退出码与产物。
+# 开关 ASMR_PROGRESS_JSON（默认 1）；pct 单调不减；同一进程每 2 秒最多一行。
+import json as _pj_json
+import time as _pj_time
+
+_PJ_ENABLED = os.environ.get("ASMR_PROGRESS_JSON", "1").strip().lower() \
+    not in ("0", "false", "off", "no", "")
+_PJ_T0 = _pj_time.time()
+_PJ_EST = float(os.environ.get("ASMR_PROGRESS_EST", "0") or 0)
+_PJ_LAST_T = 0.0
+_PJ_LAST_PCT = -1.0
+
+
+def _pj(stage, cur, total, msg="", pct=None, force=False, min_interval=2.0):
+    global _PJ_LAST_T, _PJ_LAST_PCT
+    if not _PJ_ENABLED:
+        return
+    _now = _pj_time.time()
+    if (not force) and (_now - _PJ_LAST_T) < min_interval:
+        return
+    try:
+        _cur = int(cur)
+        _tot = int(total)
+    except Exception:
+        return
+    if pct is None:
+        if _tot > 0:
+            pct = _cur / _tot * 100.0
+        else:
+            _el = _now - _PJ_T0
+            pct = min(99.0, _el / _PJ_EST * 100.0) if _PJ_EST > 0 else 0.0
+    try:
+        pct = float(pct)
+    except Exception:
+        pct = 0.0
+    if pct < _PJ_LAST_PCT:
+        pct = _PJ_LAST_PCT
+    if pct > 100.0:
+        pct = 100.0
+    if pct < 0.0:
+        pct = 0.0
+    _PJ_LAST_T = _now
+    _PJ_LAST_PCT = pct
+    try:
+        _line = _pj_json.dumps(
+            {"stage": stage, "cur": _cur, "total": _tot,
+             "pct": round(pct, 1), "msg": msg},
+            ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return
+    print("@@PJ@@ " + _line, flush=True)
+
 # ── 心跳：让界面能看到"还在跑" ──
 import threading as _ht
 import time as _hb_time
@@ -452,6 +505,228 @@ def expand_with_sr(vocals, segs, lens, sr, total_len, ch):
 
 
 # ══════════════════════════════════════════════════════════
+# P3：块间并行分离（ASMR_SEP_PARALLEL，默认 2=自动过闸并行；设 1 强制串行）
+# ══════════════════════════════════════════════════════════
+# 设计要点（详见 P3_人声分离并行_实现报告.md）：
+#   · audio_separator 的 Separator / 模型实例带可变状态（per-call 的
+#     audio_file_path、输出路径、clear_file_specific_paths 等），
+#     **不能跨线程共享** —— 每个 worker 用【独立实例】，不是加锁。
+#     加锁会让分离重新串行，等于没并行。
+#   · 并行只改「分离」这一步的调度；写盘仍走 write_vocals_batches，
+#     且按【批号升序】把结果装回 batch_args —— 顺序/拼接/写盘与串行逐字节一致。
+#   · 显存/提交内存不够时自动退回串行；异常向上抛给单文件处理（记为失败）。
+_PARA_EXTRA_SEPS = []   # 额外 worker 的 Separator（不含主实例），跨文件复用
+
+
+class _SepCancelled(Exception):
+    """并行任务被取消（用户中断 / 其它批已失败）。"""
+    pass
+
+
+def _gpu_free_bytes():
+    """当前 CUDA 设备空闲显存（字节）；不可用返回 None。"""
+    try:
+        if torch.cuda.is_available():
+            free, _total = torch.cuda.mem_get_info()
+            return int(free)
+    except Exception:
+        pass
+    return None
+
+
+def _is_oom(exc):
+    """异常是否为『显存/内存不足』（用于自动退回串行）。"""
+    try:
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            return True
+    except Exception:
+        pass
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc).lower()
+    return ("out of memory" in msg or "not enough memory" in msg
+            or "defaultcpuallocator" in msg or "cannot allocate memory" in msg)
+
+
+def _parallel_workers_for(batches):
+    """决定本文件用几个 worker 并行（返回 1 = 串行）。
+
+    ASMR_SEP_PARALLEL：默认 2=自动（过显存/内存闸才并行，否则串行）；设 1 强制串行。
+    只有批数 >=2 才有意义。并行前先过两道资源闸，任一不过就退回串行：
+      ① 显存：主模型已加载，再放 (want-1) 份模型够不够；
+      ② 提交内存：并行时同时活着 want 批，宿主提交额度要能容纳。
+    """
+    try:
+        want = int(os.environ.get("ASMR_SEP_PARALLEL", "2"))
+    except (TypeError, ValueError):
+        want = 1
+    if want < 2 or len(batches) < 2:
+        return 1
+    want = min(want, len(batches), 4)
+    try:
+        _max_speech = max(sum(e - a for a, e in b) for b in batches)
+    except Exception:
+        _max_speech = 0.0
+    # ① 显存闸：每份额外模型按 2.7 GB 保守估（权重 + 激活余量）
+    free = _gpu_free_bytes()
+    if free is None:
+        print("  [并行] 检测不到 CUDA 显存（核显/无独显），保守退回串行")
+        return 1
+    _need_gpu = int(2.7 * _GB) * (want - 1) + int(0.5 * _GB)
+    if free < _need_gpu:
+        print(f"  [并行] 显存不足：空闲 {free / _GB:.1f} GB < 需 {_need_gpu / _GB:.1f} GB，退回串行")
+        return 1
+    # ② 提交内存闸：want 批同时在内存
+    try:
+        _phys, _commit = _memory_status()
+        _avail = _commit or _phys
+        if _avail and _max_speech > 0:
+            _per_batch = int(_max_speech * 2.2 * 1024 * 1024 + 0.5 * _GB)
+            _need_host = _per_batch * want + int(0.5 * _GB)
+            if _avail < _need_host:
+                print(f"  [并行] 可用提交内存不足：{_avail / _GB:.1f} GB < 需 {_need_host / _GB:.1f} GB，退回串行")
+                return 1
+    except Exception:
+        pass
+    return want
+
+
+def _get_extra_separator(i):
+    """取第 i 个额外 worker 的 Separator（延迟创建，未加载模型）。"""
+    while len(_PARA_EXTRA_SEPS) <= i:
+        _PARA_EXTRA_SEPS.append(build_separator())
+    return _PARA_EXTRA_SEPS[i]
+
+
+def _drop_extra_separators():
+    """清掉额外的 Separator 实例并释放显存（退回串行 / 出错时用）。"""
+    global _PARA_EXTRA_SEPS
+    _PARA_EXTRA_SEPS = []
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _make_parallel_separate_fn(n_workers):
+    """构造并行用的 separate 可调用对象。
+
+    内部维护 n_workers 个【互不共享】的 Separator（主实例 + 额外实例）。
+    每个 worker 同一时刻只借用一个实例（queue 收发），保证同一实例永不
+    被两个线程同时调用 —— 这是 audio_separator 非线程安全下的正确用法。
+    额外实例延迟到首次使用时 load_model；显存不够会在 worker 线程里抛
+    OOM，由上层捕获后退回串行。
+    """
+    import queue as _queue
+    pool = _queue.Queue()
+    pool.put(separator)                       # 主实例（已加载）
+    for _i in range(1, n_workers):
+        pool.put(_get_extra_separator(_i - 1))
+    _model_file = config["model"]["sep"]
+
+    def _fn(path):
+        sep = pool.get()
+        try:
+            if getattr(sep, "model_instance", None) is None:
+                with Heartbeat("加载并行 worker 模型"):
+                    sep.load_model(model_filename=_model_file)
+            return sep.separate(path)
+        finally:
+            pool.put(sep)
+
+    return _fn
+
+
+def _run_parallel_batch_separation(jobs, separate_fn, n_workers, cancel_event=None):
+    """并行分离相邻批，按【批号】取回结果。
+
+    jobs        : [(bi, btmp_or_None), ...]，btmp 为 None 的批跳过分离
+    separate_fn : path -> voc_files，由 _make_parallel_separate_fn 提供
+    返回          : {bi: voc_files | None}；任一批抛异常则取消其余并抛出
+                    （异常正确传播给调用方）。
+
+    不保证完成顺序，但结果以 bi 为键、由调用方按 bi 升序取用 —— 因此
+    并行不改变输出顺序/拼接位置。
+    """
+    import threading as _th
+    from concurrent.futures import ThreadPoolExecutor
+
+    results = {}
+    todo = []
+    for bi, btmp in jobs:
+        if btmp is None:
+            results[bi] = None
+        else:
+            todo.append((bi, btmp))
+    if not todo:
+        return results
+
+    cancel_event = cancel_event or _th.Event()
+    _n = max(1, int(n_workers))
+    ex = ThreadPoolExecutor(max_workers=_n, thread_name_prefix="sep-p3")
+    futures = {}
+
+    def _task(path):
+        if cancel_event.is_set():
+            raise _SepCancelled("canceled")
+        return separate_fn(path)
+
+    try:
+        for bi, btmp in todo:
+            futures[ex.submit(_task, btmp)] = bi
+        # 按提交顺序（=批号升序）回收；executor 内部并行执行
+        for fut in list(futures):
+            results[futures[fut]] = fut.result()
+    except BaseException:
+        cancel_event.set()
+        for f in futures:
+            f.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        ex.shutdown(wait=True)
+    return results
+
+
+def _read_batch_chunks(flac, sr, total_len, bsegs):
+    """按批局部读原音频，返回 (blens, bchunks)。与旧多批循环逐条一致。"""
+    blens, bchunks = [], []
+    for s, e in bsegs:
+        a = int(s * sr)
+        b2 = min(int(e * sr), total_len)
+        if b2 <= a:
+            blens.append(0)
+            continue
+        ch_, _sr2 = sf.read(flac, start=a, stop=b2, dtype="float32", always_2d=True)
+        blens.append(len(ch_))
+        bchunks.append(ch_)
+    return blens, bchunks
+
+
+def _collect_batch_output(voc_files, base, bi, tmp_files):
+    """从一次 separate() 的返回里取人声，复制成确定命名 _voc_{base}_b{bi}.wav。
+
+    返回 (vdst, ok)。逻辑与旧多批循环完全一致（含临时文件登记、Instrumental 清理）。
+    """
+    voc = [f for f in (voc_files or []) if "Vocals" in str(f)]
+    if not voc:
+        return None, False
+    vt = voc[0]
+    voc_path = vt if os.path.isabs(vt) else os.path.join(tempfile.gettempdir(), vt)
+    vdst = os.path.join(tempfile.gettempdir(), f"_voc_{base}_b{bi}.wav")
+    _shutil_disk.copyfile(voc_path, vdst)
+    tmp_files.append(voc_path)
+    if os.path.isfile(voc_path):
+        tmp_files.append(vdst)
+    for f in (voc_files or []):
+        if "Instrumental" in str(f):
+            it = f if os.path.isabs(f) else os.path.join(tempfile.gettempdir(), f)
+            if os.path.isfile(it):
+                tmp_files.append(it)
+    return vdst, True
+
+
+# ══════════════════════════════════════════════════════════
 # 主流程
 # ══════════════════════════════════════════════════════════
 extensions = (".flac", ".wav", ".mp3")
@@ -465,74 +740,84 @@ if not audio_files:
 print(f"待分离: {len(audio_files)} 个文件")
 print(f"正在加载模型: {config['model']['sep']}")
 
-separator = Separator(
-    model_file_dir=config["path"]["model"],
-    # ★ 输出到临时目录，不能直接写 1audio。
-    #   原来写 1audio 时，分离拼接音频产生的 concat_xxx_(Instrumental)/(Vocals)
-    #   也会落在 1audio 里 —— 实测跑一个文件就多出 2 个 6.6 MB 的垃圾文件，
-    #   下游第 4 步会把 Instrumental 也当成人声处理。
-    #   真正要保留的只有下面填回原长度后写的那一个。
-    output_dir=tempfile.gettempdir(),
-    output_format="wav",
-    use_autocast=True,
-    # ★ 2026-11-28 提速：原来这里的 vr_params 是**死参数** —— audio_separator
-    #   按 model_type 选 arch_specific_params（separator.py:242、:914），
-    #   BS-RoFormer 的 model_type 是 MDXC，只读 mdxc_params，vr_params 一个字段都不看。
-    #   实测证据：把 vr_params 的 overlap 4->2、shifts 2->1、batch 1->4 之后，
-    #   同一素材分离耗时 29 秒 -> 29 秒，一秒没变。
-    #   真正生效的是 mdxc_params（默认 segment_size 256 / overlap 8 / batch 1）。
-    vr_params={
-        "batch_size": 1,
-        "window_size": 512,
-        "enable_autocast": True,
-        "overlap": 8,
-        "pitch_shift": 0,
-        "shifts": 2,
-    },
-    # ★ 实测结论（2026-11-28）：mdxc 的 overlap 不是「重叠倍数」，是「步长秒数」——
-    #   mdxc_separator.py:305  desired_step = int(self.overlap * sample_rate)，:306 step = min(desired_step, chunk_size)。
-    #   chunk_size = 441 x (dim_t-1) = 8.0 秒，所以 overlap=8 时 step 恰好等于 chunk_size（不重叠）。
-    #   overlap 写 4 会让 step 变 4 秒、forward 次数翻倍（实测 45 秒 vs 29 秒）。
-    #   要更快只能减小 step 之外的量（换模型/降采样），参数层面已经到顶。
-    #   batch_size 对 RoFormer 无效（mdxc_separator.py:273 库作者原话：not utilized）。
-    #
-    # ★★ v1.40.9 修一个**短音频必崩**的 bug：segment_size 256 → 801。
-    #
-    #   崩溃现象（用户 m28070 截图 + `_运行日志.txt` 实证）：
-    #     hhd800.com@FC2-PPV-4679178_3   VAD 只圈出 2.3 秒（占 1.4%）
-    #     ERROR - Failed to process file: The size of tensor a (0) must
-    #             match the size of tensor b (100107) at non-singleton dimension 2
-    #
-    #   机理（读 audio_separator 源码推出来的）：
-    #     · 模型 yaml 的 inference.dim_t = 801（这是正常的推理窗口）
-    #     · 我们一直传 segment_size=256
-    #     · mdxc_separator.py:138 对 **< 10 秒**的音频自动把
-    #       override_model_segment_size 置 True（日志里那行
-    #       "Audio duration (2.28s) is less than 10 seconds" 就是它）
-    #     · 置 True 后 :278 改用 self.segment_size（= 我们传的 256），
-    #       而 :281 的正常分支用的是 model_data_cfgdict.inference.dim_t（= 801）
-    #     · chunk_size = stft_hop(441) × (segment_size-1)
-    #           256 → 112,455 采样 ≈ 2.55 秒
-    #           801 → 352,800 采样 ≈ 8.00 秒
-    #     · 音频 2.28 秒 < chunk 2.55 秒 → 排不满一个 chunk →
-    #       STFT 分块后某一维算出 0 → 正是 "tensor a (0)"。
-    #
-    #   也就是说：**短音频本来走的是「不该 override」的正常分支**，
-    #   结果一 override 反而把窗口从 8 秒砍到 2.55 秒，把原本能跑的长音频
-    #   窗口变成了「比音频还长」，必崩。
-    #   改成 801 与模型默认一致，override 就变成无操作，短音频也按 8 秒窗口处理
-    #   （内部会 padding），不再崩。
-    #
-    #   验证方式：拿 hhd800.com@FC2-PPV-4679178_3（VAD 2.3 秒）重跑，
-    #   应能正常产出人声，而不是 tensor a (0)。
-    mdxc_params={
-        "segment_size": 801,
-        "override_model_segment_size": False,
-        "batch_size": 1,
-        "overlap": 8,
-        "pitch_shift": 0,
-    },
-)
+def build_separator():
+    """构造并返回一个【尚未 load_model】的 Separator 实例。
+
+    参数与原单实例完全一致。P3 并行模式给每个 worker 各造一个独立实例：
+    audio_separator 的 Separator / 模型实例带可变状态（per-call 的音频路径、
+    输出路径、clear_file_specific_paths 等），跨线程共享会互相踩坏，
+    所以只能「每 worker 独立实例」，不能用共享实例加锁（加锁等于串行）。
+    """
+    return Separator(
+        model_file_dir=config["path"]["model"],
+        # ★ 输出到临时目录，不能直接写 1audio。
+        #   原来写 1audio 时，分离拼接音频产生的 concat_xxx_(Instrumental)/(Vocals)
+        #   也会落在 1audio 里 —— 实测跑一个文件就多出 2 个 6.6 MB 的垃圾文件，
+        #   下游第 4 步会把 Instrumental 也当成人声处理。
+        #   真正要保留的只有下面填回原长度后写的那一个。
+        output_dir=tempfile.gettempdir(),
+        output_format="wav",
+        use_autocast=True,
+        # ★ 2026-11-28 提速：原来这里的 vr_params 是**死参数** —— audio_separator
+        #   按 model_type 选 arch_specific_params（separator.py:242、:914），
+        #   BS-RoFormer 的 model_type 是 MDXC，只读 mdxc_params，vr_params 一个字段都不看。
+        #   实测证据：把 vr_params 的 overlap 4->2、shifts 2->1、batch 1->4 之后，
+        #   同一素材分离耗时 29 秒 -> 29 秒，一秒没变。
+        #   真正生效的是 mdxc_params（默认 segment_size 256 / overlap 8 / batch 1）。
+        vr_params={
+            "batch_size": 1,
+            "window_size": 512,
+            "enable_autocast": True,
+            "overlap": 8,
+            "pitch_shift": 0,
+            "shifts": 2,
+        },
+        # ★ 实测结论（2026-11-28）：mdxc 的 overlap 不是「重叠倍数」，是「步长秒数」——
+        #   mdxc_separator.py:305  desired_step = int(self.overlap * sample_rate)，:306 step = min(desired_step, chunk_size)。
+        #   chunk_size = 441 x (dim_t-1) = 8.0 秒，所以 overlap=8 时 step 恰好等于 chunk_size（不重叠）。
+        #   overlap 写 4 会让 step 变 4 秒、forward 次数翻倍（实测 45 秒 vs 29 秒）。
+        #   要更快只能减小 step 之外的量（换模型/降采样），参数层面已经到顶。
+        #   batch_size 对 RoFormer 无效（mdxc_separator.py:273 库作者原话：not utilized）。
+        #
+        # ★★ v1.40.9 修一个**短音频必崩**的 bug：segment_size 256 → 801。
+        #
+        #   崩溃现象（用户 m28070 截图 + `_运行日志.txt` 实证）：
+        #     hhd800.com@FC2-PPV-4679178_3   VAD 只圈出 2.3 秒（占 1.4%）
+        #     ERROR - Failed to process file: The size of tensor a (0) must
+        #             match the size of tensor b (100107) at non-singleton dimension 2
+        #
+        #   机理（读 audio_separator 源码推出来的）：
+        #     · 模型 yaml 的 inference.dim_t = 801（这是正常的推理窗口）
+        #     · 我们一直传 segment_size=256
+        #     · mdxc_separator.py:138 对 **< 10 秒**的音频自动把
+        #       override_model_segment_size 置 True（日志里那行
+        #       "Audio duration (2.28s) is less than 10 seconds" 就是它）
+        #     · 置 True 后 :278 改用 self.segment_size（= 我们传的 256），
+        #       而 :281 的正常分支用的是 model_data_cfgdict.inference.dim_t（= 801）
+        #     · chunk_size = stft_hop(441) × (segment_size-1)
+        #           256 → 112,455 采样 ≈ 2.55 秒
+        #           801 → 352,800 采样 ≈ 8.00 秒
+        #     · 音频 2.28 秒 < chunk 2.55 秒 → 排不满一个 chunk →
+        #       STFT 分块后某一维算出 0 → 正是 "tensor a (0)"。
+        #
+        #   也就是说：**短音频本来走的是「不该 override」的正常分支**，
+        #   结果一 override 反而把窗口从 8 秒砍到 2.55 秒，把原本能跑的长音频
+        #   窗口变成了「比音频还长」，必崩。
+        #   改成 801 与模型默认一致，override 就变成无操作，短音频也按 8 秒窗口处理
+        #   （内部会 padding），不再崩。
+        #
+        #   验证方式：拿 hhd800.com@FC2-PPV-4679178_3（VAD 2.3 秒）重跑，
+        #   应能正常产出人声，而不是 tensor a (0)。
+        mdxc_params={
+            "segment_size": 801,
+            "override_model_segment_size": False,
+            "batch_size": 1,
+            "overlap": 8,
+            "pitch_shift": 0,
+        },
+    )
+
+separator = build_separator()
 
 with Heartbeat(f"加载模型 {config['model']['sep']}"):
     separator.load_model(model_filename=config["model"]["sep"])
@@ -583,8 +868,10 @@ if _STAT3:
 
     _st_th3.Thread(target=_st_loop3, daemon=True).start()
 _total = len(audio_files)
+_pj("b", 0, _total, "开始", force=True)
 for _idx, flac in enumerate(audio_files, 1):
     emit("file", _idx, _total, os.path.basename(flac))
+    _pj("b", _idx - 1, _total, os.path.basename(flac))
     base = os.path.splitext(os.path.basename(flac))[0]
     print(f"\n处理: {os.path.basename(flac)}")
 
@@ -746,25 +1033,15 @@ for _idx, flac in enumerate(audio_files, 1):
             write_vocals_expanded(dst, segs, lens, sr, total_len, n_ch, voc_path)
         else:
             # ── 多批：拼接文件按批写，批批分离，流式填回 ──
+            # P3：块间并行（ASMR_SEP_PARALLEL，默认 1=串行，行为完全不变）。
             print(f"  内存不足整跑，按额度分 {len(_batches)} 批分离"
                   f"（每批语音约 {sum(e - a for a, e in _batches[0]):.0f}s）")
-            batch_args = []
-            ok_all = True
+            # ① 串行准备每批输入 flac（一次只持一批 bmerged，内存与串行一致）
+            prep = []   # [(bsegs, blens, btmp_or_None), ...] 严格按批顺序
             for bi, bsegs in enumerate(_batches):
-                blens = []
-                bchunks = []
-                for s, e in bsegs:
-                    a = int(s * sr)
-                    b2 = min(int(e * sr), total_len)
-                    if b2 <= a:
-                        blens.append(0)
-                        continue
-                    ch_, _sr2 = sf.read(flac, start=a, stop=b2, dtype="float32",
-                                        always_2d=True)
-                    blens.append(len(ch_))
-                    bchunks.append(ch_)
+                blens, bchunks = _read_batch_chunks(flac, sr, total_len, bsegs)
                 if not bchunks:
-                    batch_args.append((bsegs, blens, None))
+                    prep.append((bsegs, blens, None))
                     continue
                 bmerged = np.concatenate(bchunks, axis=0)
                 del bchunks
@@ -772,29 +1049,44 @@ for _idx, flac in enumerate(audio_files, 1):
                 write_flac(btmp, bmerged, sr)
                 _tmp_files.append(btmp)
                 del bmerged
-                with Heartbeat(f"人声分离 {base}（批 {bi + 1}/{len(_batches)}）"):
-                    voc_files = separator.separate(btmp)
-                voc = [f for f in voc_files if "Vocals" in f]
-                if not voc:
-                    print(f"  [失败] 批 {bi + 1}/{len(_batches)} 没有产出人声"
+                prep.append((bsegs, blens, btmp))
+            # ② 分离：并行（>=2 worker）或串行，结果按批号取回
+            _n_workers = _parallel_workers_for(_batches)
+            _sep_results = None
+            if _n_workers >= 2:
+                jobs = [(i, p[2]) for i, p in enumerate(prep)]
+                try:
+                    with Heartbeat(f"人声分离 {base}（并行 {_n_workers} worker）"):
+                        _sep_results = _run_parallel_batch_separation(
+                            jobs, _make_parallel_separate_fn(_n_workers), _n_workers)
+                    print(f"  [并行] {_n_workers} 个 worker 分离完成（结果按批号顺序装回）")
+                except Exception as _pe:
+                    if _is_oom(_pe):
+                        print(f"  [并行] 运行中显存/内存不足"
+                              f"（{type(_pe).__name__}: {str(_pe)[:100]}），本文件退回串行")
+                        _drop_extra_separators()
+                        _sep_results = None
+                    else:
+                        raise
+            # ③ 按批号顺序装回 batch_args（串/并行共用这段，保证顺序一致）
+            batch_args = []
+            ok_all = True
+            for bi, (bsegs_, blens_, btmp_) in enumerate(prep):
+                if btmp_ is None:
+                    batch_args.append((bsegs_, blens_, None))
+                    continue
+                if _sep_results is not None:
+                    voc_files = _sep_results.get(bi)
+                else:
+                    with Heartbeat(f"人声分离 {base}（批 {bi + 1}/{len(prep)}）"):
+                        voc_files = separator.separate(btmp_)
+                vdst, ok = _collect_batch_output(voc_files, base, bi, _tmp_files)
+                if not ok:
+                    print(f"  [失败] 批 {bi + 1}/{len(prep)} 没有产出人声"
                           f"（常见原因：内存不足）")
                     ok_all = False
                     break
-                vt = voc[0]
-                voc_path = (vt if os.path.isabs(vt)
-                            else os.path.join(tempfile.gettempdir(), vt))
-                # 立刻改名：下一批的输入文件名不同，输出不会撞名，但改名更稳
-                vdst = os.path.join(tempfile.gettempdir(), f"_voc_{base}_b{bi}.wav")
-                _shutil_disk.copyfile(voc_path, vdst)
-                _tmp_files.append(voc_path)
-                if os.path.isfile(voc_path):
-                    _tmp_files.append(vdst)
-                for f in voc_files:
-                    if "Instrumental" in f:
-                        it = f if os.path.isabs(f) else os.path.join(tempfile.gettempdir(), f)
-                        if os.path.isfile(it):
-                            _tmp_files.append(it)
-                batch_args.append((bsegs, blens, vdst))
+                batch_args.append((bsegs_, blens_, vdst))
             if not ok_all:
                 _fail.append((base, "分批分离未产出人声（可能内存不足）"))
                 continue
@@ -824,6 +1116,7 @@ try:
 except Exception:
     pass
 emit("stage", "done", 3)
+_pj("b", _total, _total, "全部完成", force=True)
 print("\n" + "=" * 60)
 print(f"人声分离完成：成功 {len(_ok)} 个，失败 {len(_fail)} 个，"
       f"跳过 {len(_skip)} 个（无语音）")

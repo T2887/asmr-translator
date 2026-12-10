@@ -15,6 +15,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -140,6 +141,211 @@ pub fn set_speech_gate(on: bool) {
     SPEECH_GATE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 云端翻译端点（v1.40.9）。只有云端模式会用到。
+///
+/// 三个值都从界面输入框来，子进程通过 ASMR_LLM_BASE / ASMR_LLM_KEY /
+/// ASMR_LLM_MODEL 读到。base 为空 → light_translate.py 仍走本地模型，
+/// 所以这三个变量在其它模式下留空是安全的。
+static LLM_BASE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LLM_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LLM_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 云端提示词模式：asmr（默认）/ plain / 自定义文本。子进程通过 ASMR_LLM_PROMPT 读到。
+static LLM_PROMPT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 设置云端端点（地址 / 密钥 / 模型名）。空串表示不用云端。
+pub fn set_llm(base: &str, key: &str, model: &str) {
+    if let Ok(mut v) = LLM_BASE.lock() {
+        *v = base.trim().to_string();
+    }
+    if let Ok(mut v) = LLM_KEY.lock() {
+        *v = key.trim().to_string();
+    }
+    if let Ok(mut v) = LLM_MODEL.lock() {
+        *v = model.trim().to_string();
+    }
+}
+
+/// 设置云端提示词模式。空串按 asmr 处理。
+pub fn set_llm_prompt(prompt: &str) {
+    if let Ok(mut v) = LLM_PROMPT.lock() {
+        *v = prompt.to_string();
+    }
+}
+
+/// 读一个云端字段（拿锁失败时返回空串，宁可退回本地也不要崩）。
+fn llm_get(m: &std::sync::Mutex<String>) -> String {
+    m.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// 兼容模式用哪个 Vulkan 设备跑本地模型（v1.40.10）。
+///
+/// 空串 = 让 light_translate.py 的 pick_device() 按老规则自动挑
+/// （非 N 卡独显 → 核显 → N 卡兜底 → CPU）。界面上选了具体设备就写
+/// "Vulkan0" / "Vulkan1" 之类的 id，选「CPU」写 "none"。
+/// 子进程通过 ASMR_LLAMA_DEVICE 读到。
+static LLAMA_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 设置兼容模式的运行设备（空串 = 自动）。
+pub fn set_llama_device(dev: &str) {
+    if let Ok(mut v) = LLAMA_DEVICE.lock() {
+        *v = dev.trim().to_string();
+    }
+}
+
+/// 当前选定的运行设备（空串表示自动）。
+pub fn llama_device() -> String {
+    llm_get(&LLAMA_DEVICE)
+}
+
+/// Vulkan 设备信息：(id, 名字, 总显存 MiB, 空闲显存 MiB)。
+pub type DevInfo = (String, String, i64, i64);
+
+static DEV_CACHE: std::sync::Mutex<Option<Vec<DevInfo>>> = std::sync::Mutex::new(None);
+static DEV_PROBING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 取已探测到的 Vulkan 设备列表（还没探测完时返回 None）。
+pub fn vulkan_devices() -> Option<Vec<DevInfo>> {
+    DEV_CACHE.lock().ok().and_then(|g| g.clone())
+}
+
+/// 后台跑一次 `llama-server.exe --list-devices`，结果缓存起来。
+///
+/// 【为什么放后台】这个调用要 1~2 秒（它要初始化 Vulkan loader），
+/// 在 UI 线程里同步跑会让窗口卡住。列表只有开机后第一次需要探测，
+/// 之后一直用缓存。
+pub fn probe_devices_async() {
+    if DEV_PROBING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if DEV_CACHE.lock().map(|g| g.is_some()).unwrap_or(false) {
+        DEV_PROBING.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut list: Vec<DevInfo> = Vec::new();
+        let exe = std::env::current_exe().ok().and_then(|p| {
+            p.parent()
+                .map(|d| d.join("llama").join("llama-server.exe"))
+        });
+        if let Some(exe) = exe {
+            if let Ok(o) = std::process::Command::new(&exe)
+                .arg("--list-devices")
+                .output()
+            {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let t = line.trim();
+                    if !t.starts_with("Vulkan") {
+                        continue;
+                    }
+                    let Some((idx, rest)) = t.split_once(':') else {
+                        continue;
+                    };
+                    let name = rest.split('(').next().unwrap_or("").trim().to_string();
+                    let (mut total, mut free) = (0i64, 0i64);
+                    if let Some(p) = rest.find('(') {
+                        let inner = &rest[p + 1..];
+                        // 形如 "11943 MiB, 11175 MiB free)"
+                        let nums: Vec<i64> = inner
+                            .split(|c: char| !c.is_ascii_digit())
+                            .filter(|x| !x.is_empty())
+                            .filter_map(|x| x.parse::<i64>().ok())
+                            .collect();
+                        if nums.len() >= 1 {
+                            total = nums[0];
+                        }
+                        if nums.len() >= 2 {
+                            free = nums[1];
+                        }
+                    }
+                    list.push((idx.trim().to_string(), name, total, free));
+                }
+            }
+        }
+        if let Ok(mut g) = DEV_CACHE.lock() {
+            *g = Some(list);
+        }
+        DEV_PROBING.store(false, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// 按 pick_device() 的老规则挑一个推荐设备 id；返回 None 表示推荐 CPU。
+///
+/// 【为什么在 Rust 里重写一遍】界面要在下拉里标出「推荐」那项，
+/// 而真正的选择仍然在 Python 侧（pick_device 的 env 覆盖分支）。
+/// 两边的判断规则必须一致，所以这里照抄 light_translate.py:pick_device
+/// 的分支顺序：非 N 卡独显 → 核显 → N 卡兜底 → CPU。
+/// 兼容模式的翻译模型是否已换成 E2B（→ 不再推荐 Vulkan 设备）。
+fn has_gemma_model() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .map(|d| d.join("model").join("gemma-4-E2B-asmr-Q4_K_M.gguf").is_file())
+        .unwrap_or(false)
+}
+
+pub fn recommend_device(list: &[DevInfo]) -> Option<String> {
+    const MIN_FREE: i64 = 2560;
+
+    // ★ v1.41.0：兼容模式的翻译模型换成了 E2B（3.4 GB Q4_K_M）。它在核显上
+    //   比纯 CPU 还慢（共享内存带宽低，实测 1.53 s/句 vs CPU 0.85），
+    //   所以这版直接推荐 CPU；想要 GPU 的用户在「运行设备」里手选。
+    if has_gemma_model() {
+        return None;
+    }
+
+    fn nvidia(name: &str) -> bool {
+        let low = name.to_lowercase();
+        ["nvidia", "geforce", "rtx", "quadro", "tesla"]
+            .iter()
+            .any(|k| low.contains(k))
+    }
+
+    fn integrated(name: &str, total: i64) -> bool {
+        let low = name.to_lowercase();
+        if [
+            "rx ", "rx(", "radeon pro", "arc a", "arc b", "arc(tm) a", "arc(tm) b",
+            "xe max", "quadro", "geforce", "rtx", "tesla",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+        {
+            return false;
+        }
+        if [
+            "uhd graphics", "iris", "vega", "radeon(tm) graphics", "radeon graphics",
+            "780m", "760m", "740m", "680m", "660m",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+        {
+            return true;
+        }
+        total > 16384
+    }
+
+    let non_n: Vec<&DevInfo> = list.iter().filter(|d| !nvidia(&d.1)).collect();
+    // ① 非 N 卡独显
+    for d in &non_n {
+        if !integrated(&d.1, d.2) && d.3 >= MIN_FREE {
+            return Some(d.0.clone());
+        }
+    }
+    // ② 核显
+    for d in &non_n {
+        if integrated(&d.1, d.2) && d.3 >= MIN_FREE {
+            return Some(d.0.clone());
+        }
+    }
+    // ③ N 卡兜底
+    for d in list {
+        if d.3 >= MIN_FREE {
+            return Some(d.0.clone());
+        }
+    }
+    None
+}
+
 /// 设置是否生成日文字幕（子进程通过 ASMR_JPN_SUB 读到）。
 pub fn set_jpn_sub(on: bool) {
     JPN_SUB.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -236,57 +442,74 @@ pub fn resume_current() -> bool {
 
 /// 把一路管道里的内容按行抽出来，逐行交给回调。
 ///
-/// 关键点：用 read_until 读【字节】，不用 read_line。
-/// read_line 要求 UTF-8，而脚本输出是 GBK，中文会直接报错。
+/// 单调时钟的毫秒数（只用于比较「多久没有新输出」，绝对值无意义）。
+///
+/// 为什么不用 SystemTime：系统改时间/对时会让它倒退或跳变，
+/// 看门狗会误判成「很久没输出」。Instant 单调，只进不退。
+fn mono_ms() -> u64 {
+    use std::sync::OnceLock;
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// 把攒在 pending 里的一段字节解成一行交给回调。
+///
+/// 用 lossy 兜底：run_script 里已经用 PYTHONIOENCODING 钉死了子进程的输出
+/// 编码，但万一混进非 UTF-8 字节（比如脚本直接读了 GBK 文件），也只是那一行
+/// 出现替换字符，不会中断整个流程。
+fn emit_line(pending: &[u8], on_line: &LineCallback) {
+    let s = String::from_utf8_lossy(pending);
+    let t = s.trim();
+    if !t.is_empty() {
+        on_line(t);
+    }
+}
+
 fn pump<R>(reader: R, on_line: LineCallback, tag: &'static str) -> thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
-        let mut raw: Vec<u8> = Vec::with_capacity(4096);
+        // ★ v1.5.1（2026-12-07，用户 m40704 反馈「分离人声卡 48%」）：
+        //   这里原来用 read_until(b'\n')，但 tqdm 的进度条是【\r 刷新】的，
+        //   只有整条进度条跑完才写 '\r\n' —— 于是几十万字节的进度全卡在
+        //   管道里读不到，stage_frac 恒 0，界面只能拿「已用/预估」冒充，
+        //   于是死死钉在 48%（0.14 + 0.36×0.95）。
+        //   改成按字节扫 \r 和 \n，每遇到分隔符就把攒着的一段吐出去。
+        //   实测同一台机：旧逻辑 1 秒内命中 0 行，新逻辑 12 行、frac 0→1。
+        let mut pending: Vec<u8> = Vec::with_capacity(4096);
+        let mut buf = [0u8; 8192];
 
         loop {
-            raw.clear();
-            match reader.read_until(b'\n', &mut raw) {
+            match reader.read(&mut buf) {
                 // 读到 0 字节 = 管道关闭 = 子进程结束了这一路输出
                 Ok(0) => break,
-                Ok(_) => {
-                    // 去掉行尾的 \r\n
-                    while matches!(raw.last(), Some(b'\n') | Some(b'\r')) {
-                        raw.pop();
-                    }
-                    // 按 UTF-8 解。run_script 里已经用 PYTHONIOENCODING 钉死了
-                    // 子进程的输出编码，所以这里不用再猜是 GBK 还是 UTF-8。
-                    // 用 lossy 是兜底：万一某行混进了非 UTF-8 字节（比如脚本里
-                    // 直接读了 GBK 文件），也只是那一行出现替换字符，不会中断整个流程。
-                    let text = String::from_utf8_lossy(&raw);
-
-                    // ★ 再按 \r 切一次。
-                    //
-                    //   上游 read_until(b'\n') 只认换行符，但 tqdm 进度条
-                    //   是用 \r 回车的（原地刷新同一行）。所以一个"行"里
-                    //   可能塞了好几次进度更新：
-                    //       0%|...\r  5%|...\r 10%|...\r 15%|...
-                    //   整个字符串当一行交给界面的话，正则 search 只能
-                    //   匹配到【最早】那个进度（0%），后面的全被忽略 ——
-                    //   进度条于是永远停在起点，直到这一步结束才跳变。
-                    //
-                    //   实测症状：第3步分离的 tqdm 明明是整数格式 8/173，
-                    //   进度条却从 14% 直接跳到 50%。
-                    for seg in text.split(['\r', '\n']) {
-                        let s = seg.trim();
-                        if !s.is_empty() {
-                            on_line(s);
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !pending.is_empty() {
+                                emit_line(&pending, &on_line);
+                                pending.clear();
+                            }
+                        } else if pending.len() < 262_144 {
+                            // 上限 256 KB：正常一行不会这么长，真有就是某个
+                            // 进程在狂喷不带分隔符的二进制，强制断开免得吃内存。
+                            pending.push(b);
                         }
                     }
                 }
                 Err(e) => {
-                    // 读管道出错通常意味着子进程异常退出，记一笔就结束本路
                     eprintln!("[{tag}] pipe read error: {e}");
                     break;
                 }
             }
+        }
+        // 收尾：最后一段可能没有分隔符（比如脚本最后一行没换行）
+        if !pending.is_empty() {
+            emit_line(&pending, &on_line);
         }
     })
 }
@@ -381,6 +604,17 @@ pub fn run_script(
                 "0"
             },
         )
+        // ★ v1.40.9：云端翻译端点（只有兼容/云端模式用得到）。
+        //   每次都显式给值 —— 空串就是「走本地模型」，不能让上一轮的
+        //   残留值把本地模式劫持到云端去。
+        .env("ASMR_LLM_BASE", llm_get(&LLM_BASE))
+        .env("ASMR_LLM_KEY", llm_get(&LLM_KEY))
+        .env("ASMR_LLM_MODEL", llm_get(&LLM_MODEL))
+        .env("ASMR_LLM_PROMPT", llm_get(&LLM_PROMPT))
+        // ★ v1.40.10：兼容模式用哪块 Vulkan 设备跑本地模型。
+        //   空串 = 自动（非 N 卡独显 → 核显 → N 卡 → CPU）；
+        //   "Vulkan0"/"Vulkan1" = 用户在下拉里指定；"none" = 强制 CPU。
+        .env("ASMR_LLAMA_DEVICE", llm_get(&LLAMA_DEVICE))
         // ★ 诊断开关：诊断版编译时（config::DIAG_MODE = true）传 1，
         //   让 d_语音识别.py 把崩溃现场逐行写进 _诊断.txt。
         //   正式版传 0，Python 侧所有诊断代码直接跳过（不写文件、不起子进程）。
@@ -427,12 +661,61 @@ pub fn run_script(
         .take()
         .ok_or_else(|| "拿不到 stderr 管道".to_string())?;
 
-    let cb: LineCallback = Arc::new(on_line);
+    // ★ v1.5.1（m40585）：看门狗。
+    //
+    //   实测反馈：精简模式第 3 步「分离人声」如果 UVR / BS-RoFormer
+    //   在驱动层卡住，子进程会一直不退出、也不再有输出 —— 而界面上
+    //   的进度条同时被 clamp 在 48%，用户只能干等一小时。
+    //
+    //   这里用「最后一行输出的时刻」做心跳：超过 WATCHDOG_IDLE_SECS
+    //   秒一行都没有，就判定卡死，杀掉整棵进程树并报错。
+    //
+    //   阈值取 600 秒的理由：
+    //     · 分离人声的心跳是每 3 秒一行（b_分离人声.py 的 Heartbeat），
+    //       10 分钟没动静必然是死了；
+    //     · 兼容模式翻译单句退化重试最坏静默 3 次 × 120 秒 = 360 秒，
+    //       600 秒留了足够余量，不会误杀在重试的句子。
+    const WATCHDOG_IDLE_SECS: u64 = 600;
+    let beat = Arc::new(AtomicU64::new(0u64));
+    let beat_cb = Arc::clone(&beat);
+    let inner: LineCallback = Arc::new(on_line);
+    let cb: LineCallback = Arc::new(move |s: &str| {
+        beat_cb.store(mono_ms(), Ordering::Relaxed);
+        inner(s);
+    });
 
     let h_out = pump(stdout, Arc::clone(&cb), "stdout");
     let h_err = pump(stderr, Arc::clone(&cb), "stderr");
 
-    // 等两路都读完（等于等管道关闭），再等进程退出
+    // 轮询两路读线程是否结束（管道关闭 = 子进程退出），顺便看门狗。
+    let t0 = std::time::Instant::now();
+    loop {
+        if h_out.is_finished() && h_err.is_finished() {
+            break;
+        }
+        let last = beat.load(Ordering::Relaxed);
+        let idle = if last == 0 {
+            // 一行都还没读到：从 spawn 之后开始算
+            t0.elapsed().as_secs()
+        } else {
+            mono_ms().saturating_sub(last) / 1000
+        };
+        if idle > WATCHDOG_IDLE_SECS {
+            let msg = format!(
+                "[看门狗] 已经 {idle} 秒没有任何输出，判定为卡死，已强制结束：{script}"
+            );
+            kill_current();
+            // 收尸：杀完之后管道会关闭，两个读线程应当很快退出
+            let _ = h_out.join();
+            let _ = h_err.join();
+            if let Ok(mut slot) = CURRENT_PID.lock() {
+                *slot = None;
+            }
+            return Err(msg);
+        }
+        thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // 两路都结束了，join 会立刻返回
     if h_out.join().is_err() {
         return Err("stdout 读取线程 panic".to_string());
     }
@@ -453,9 +736,428 @@ pub fn run_script(
     Ok(status.code().unwrap_or(-1))
 }
 
+// ── 剪贴板直读（v1.40.10）────────────────────────────────────
+//
+// 为什么不用 egui 的粘贴：用户反馈「密钥复制不进去」。
+// egui 的粘贴要靠 winit 把 Ctrl+V 翻译成 Event::Paste 再去问剪贴板，
+// 中间任何一环（焦点、快捷键表、输入法拦截）掉链子就静默失败。
+// 这个函数直接问 Windows 要 CF_UNICODETEXT，优先级完全在我们手里。
+//
+// 返回空串 = 剪贴板里没有文本 / 被别的程序占着。
+#[cfg(windows)]
+pub fn clipboard_text() -> String {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return String::new();
+        }
+        // 剪贴板是全局独占资源，别的程序占着时会失败，重试几次
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !opened {
+            return String::new();
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if h.is_null() {
+            CloseClipboard();
+            return String::new();
+        }
+        let p = GlobalLock(h) as *const u16;
+        if p.is_null() {
+            CloseClipboard();
+            return String::new();
+        }
+        let bytes = GlobalSize(h);
+        let cap = bytes / 2;
+        let mut n = 0usize;
+        while n < cap && *p.add(n) != 0 {
+            n += 1;
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+        GlobalUnlock(h);
+        CloseClipboard();
+        out
+    }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_text() -> String {
+    String::new()
+}
+
+// ── 云端端点配置（v1.40.10）───────────────────────────────────
+//
+// 用户要求的：地址 / 模型 / 密钥每次重启都要重填，太烦。
+// 这里存成程序目录下的 cloud_eps.tsv，点一下就能切回来。
+//
+// 密钥不落明文：走 Windows DPAPI（CryptProtectData，用户级）。
+// 只有「同一台机器 + 同一个 Windows 账户」解得开；换机器读出来
+// 是解不开的密文，这里返回空串 + key_locked=true，让用户重填，
+// 而不是甩一个他看不懂的错误。
+//
+// 文件格式：一行一条，TAB 分隔 `名字<TAB>base<TAB>model<TAB>hex密文`。
+// 不引 serde：4 个字段不值得多一个依赖，手写解析也坏不了。
+
+#[derive(Clone, Debug, Default)]
+pub struct CloudEp {
+    pub name: String,
+    pub base: String,
+    pub model: String,
+    /// 明文密钥，只在内存里活，不写盘
+    pub key: String,
+    /// true = 有密文但解不开（换了机器 / 换了账户）
+    pub key_locked: bool,
+}
+
+fn cloud_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("cloud_eps.tsv")
+}
+
+fn to_hex(b: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        s.push(H[(x >> 4) as usize] as char);
+        s.push(H[(x & 15) as usize] as char);
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() % 2 != 0 {
+        return None;
+    }
+    let one = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut v = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        v.push((one(b[i])? << 4) | one(b[i + 1])?);
+    }
+    Some(v)
+}
+
+#[cfg(windows)]
+fn dpapi_enc(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    if data.is_empty() {
+        return Some(Vec::new());
+    }
+    unsafe {
+        let mut inb = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut outb = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptProtectData(
+            &mut inb,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut outb,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(outb.pbData, outb.cbData as usize).to_vec();
+        LocalFree(outb.pbData as *mut _);
+        Some(v)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_dec(data: &[u8]) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    if data.is_empty() {
+        return Some(Vec::new());
+    }
+    unsafe {
+        let mut inb = CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr() as *mut u8,
+        };
+        let mut outb = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        let ok = CryptUnprotectData(
+            &mut inb,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut outb,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(outb.pbData, outb.cbData as usize).to_vec();
+        LocalFree(outb.pbData as *mut _);
+        Some(v)
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi_enc(data: &[u8]) -> Option<Vec<u8>> {
+    Some(data.to_vec())
+}
+#[cfg(not(windows))]
+fn dpapi_dec(data: &[u8]) -> Option<Vec<u8>> {
+    Some(data.to_vec())
+}
+
+/// 从 base 里抠一个适合当名字的短标签：`https://api.deepseek.com/v1` → `api.deepseek.com`
+pub fn cloud_name_of(base: &str) -> String {
+    let s = base.trim();
+    let s = s.split("://").nth(1).unwrap_or(s);
+    let host = s.split('/').next().unwrap_or(s);
+    if host.is_empty() {
+        "未命名".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// 读全部已存端点。文件不存在 / 读不动都返回空列表，不报错。
+pub fn cloud_load() -> Vec<CloudEp> {
+    let txt = match std::fs::read_to_string(cloud_path()) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for raw in txt.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let (key, locked) = match from_hex(f[3]).and_then(|b| dpapi_dec(&b)) {
+            Some(k) if !k.is_empty() => (String::from_utf8_lossy(&k).to_string(), false),
+            Some(_) => (String::new(), false),
+            None => (String::new(), true),
+        };
+        out.push(CloudEp {
+            name: f[0].to_string(),
+            base: f[1].to_string(),
+            model: f[2].to_string(),
+            key,
+            key_locked: locked,
+        });
+    }
+    out
+}
+
+/// 整个列表写回。密钥在这里才加密，调用方传的是明文。
+pub fn cloud_store(list: &[CloudEp]) -> bool {
+    let mut buf = String::new();
+    buf.push_str("# ASMR 翻译器 · 云端端点配置（密钥为 DPAPI 密文，换机器读不出来）\n");
+    for e in list {
+        let base = e.base.trim();
+        if base.is_empty() {
+            continue;
+        }
+        // 解不开的密文：保持原样重写回去是做不到的（明文已丢），
+        // 这种情况把密钥字段留空，等于让用户重填一次。
+        let hexkey = match dpapi_enc(e.key.as_bytes()) {
+            Some(ct) => to_hex(&ct),
+            None => String::new(),
+        };
+        buf.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            e.name.replace(['\t', '\n', '\r'], " "),
+            base,
+            e.model.trim(),
+            hexkey
+        ));
+    }
+    std::fs::write(cloud_path(), buf).is_ok()
+}
+
+/// 保存/更新一条。base 相同就覆盖（改名也一起改）。
+pub fn cloud_upsert(base: &str, model: &str, key: &str) -> bool {
+    let base = base.trim();
+    if base.is_empty() {
+        return false;
+    }
+    let mut list = cloud_load();
+    if let Some(e) = list.iter_mut().find(|e| e.base.trim() == base) {
+        e.model = model.trim().to_string();
+        if !key.is_empty() {
+            e.key = key.to_string();
+        }
+        e.name = cloud_name_of(base);
+        e.key_locked = false;
+    } else {
+        list.push(CloudEp {
+            name: cloud_name_of(base),
+            base: base.to_string(),
+            model: model.trim().to_string(),
+            key: key.to_string(),
+            key_locked: false,
+        });
+    }
+    cloud_store(&list)
+}
+
+pub fn cloud_remove(base: &str) -> bool {
+    let base = base.trim();
+    let mut list = cloud_load();
+    let before = list.len();
+    list.retain(|e| e.base.trim() != base);
+    if list.len() == before {
+        return false;
+    }
+    cloud_store(&list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 模拟「分块到达、块与块之间没有换行符」的管道 —— 这正是 tqdm 的行为。
+    ///
+    /// 每块都以 `\r` 开头（tqdm 回车刷新），块内没有 `\n`；
+    /// 只在整个进度条结束时才出现 `\r\n`。
+    struct Trickle {
+        chunks: Vec<&'static [u8]>,
+        i: usize,
+        /// 第 3 次 read（也就是 EOF 那次）时，on_line 已经收到了几行
+        seen_at_eof: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.i >= self.chunks.len() {
+                return Ok(0);
+            }
+            if self.i == self.chunks.len() - 1 {
+                // 最后一块（这里是 EOF 前的那一块）被取走时，前面几块
+                // 早就该交出去了 —— 旧实现到这一刻还是 0 行。
+                let n = self
+                    .seen
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                self.seen_at_eof
+                    .store(n, std::sync::atomic::Ordering::SeqCst);
+            }
+            let c = self.chunks[self.i];
+            buf[..c.len()].copy_from_slice(c);
+            self.i += 1;
+            Ok(c.len())
+        }
+    }
+
+    // ★ v1.5.1 回归测试（用户 m40704 反馈「分离人声卡 48%，一个小时不动」）。
+    //
+    //   audio_separator 的 BS-RoFormer 走 mdxc 架构，mdxc_separator.py:320 就是
+    //       for i in tqdm(range(0, mix.shape[1], step)):
+    //   它会每 0.1 秒往 stderr 写一行 '\r 45%|█████| 78/173 [00:30<00:45, 2.5it/s]'。
+    //   tqdm 用 \r 刷新、不写换行，只有整条进度条跑完才补一个 '\r\n'。
+    //
+    //   旧实现是 read_until(b'\n') —— 它要看到换行才返回，于是几十万字节的
+    //   进度全积压在管道里，一整步分离期间 stage_frac 恒为 0，界面只能拿
+    //   「已用/预估」冒充进度，0.14 + 0.36×0.95 恰好 = 0.48，死死钉在 48%。
+    //
+    //   实测（H:\_asmr\_tools\t_pipe2.py / t_pipe3.py，同一台机、同样的
+    //   tqdm 子进程）：旧逻辑 1 秒内命中 0 行；新逻辑命中 12 行，frac 0→1。
+    #[test]
+    fn pump_emits_cr_progress_before_eof() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_at_eof = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let reader = Trickle {
+            chunks: vec![
+                b"\r 10%|\xe2\x96\x88| 2/20 [00:00<00:01, 19.8it/s]",
+                b"\r 50%|\xe2\x96\x88\xe2\x96\x88| 10/20 [00:01<00:01, 19.8it/s]",
+                b"\r100%|\xe2\x96\x88\xe2\x96\x88\xe2\x96\x88| 20/20 [00:02<00:00, 19.9it/s]\r\n",
+            ],
+            i: 0,
+            seen_at_eof: std::sync::Arc::clone(&seen_at_eof),
+            seen: std::sync::Arc::clone(&seen),
+        };
+
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l2 = std::sync::Arc::clone(&lines);
+        let s2 = std::sync::Arc::clone(&seen);
+        let cb: LineCallback = std::sync::Arc::new(move |s: &str| {
+            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            l2.lock().unwrap().push(s.to_string());
+        });
+
+        pump(reader, cb, "test").join().unwrap();
+
+        // 关键断言：还没到 EOF，第一块就已经交出去了。
+        //   旧实现（read_until(b'\n')）在这一刻是 0 —— 它要等到 EOF 才把
+        //   攒了一整步的进度一次性吐出来，界面于是全程拿不到 stage_frac。
+        //   为什么是 1 而不是 2：BufReader 会预读，第 N 次 read 时底层只
+        //   下发了第 N 块，第 N-1 块刚好在那时被分隔符切出来。
+        let n_before_eof = seen_at_eof.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            n_before_eof >= 1,
+            "读到 EOF 之前就应该已经有进度行交出去（旧实现是 0，那正是进度条卡死的根因），实际 {n_before_eof}"
+        );
+
+        let v = lines.lock().unwrap();
+        assert_eq!(v.len(), 3, "三条 tqdm 进度行都要收到，实际：{:?}", *v);
+        assert!(v[0].contains("2/20"), "第 1 行内容不对：{}", v[0]);
+        assert!(v[1].contains("10/20"), "第 2 行内容不对：{}", v[1]);
+        assert!(v[2].contains("20/20"), "第 3 行内容不对：{}", v[2]);
+        // 空行/纯分隔符不能变成回调（否则界面「当前动作」会被刷成空白）
+        assert!(v.iter().all(|s| !s.trim().is_empty()));
+    }
+
+    // 最后一行没有换行符（脚本末尾少写一个 \n）也要交出去，不然日志会丢最后一句。
+    #[test]
+    fn pump_flushes_tail_without_separator() {
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let l2 = std::sync::Arc::clone(&lines);
+        let cb: LineCallback = std::sync::Arc::new(move |s: &str| {
+            l2.lock().unwrap().push(s.to_string());
+        });
+        let cursor = std::io::Cursor::new(b"first line\nlast line no newline".to_vec());
+        pump(cursor, cb, "test").join().unwrap();
+        let v = lines.lock().unwrap();
+        assert_eq!(v.len(), 2, "实际：{:?}", *v);
+        assert_eq!(v[0], "first line");
+        assert_eq!(v[1], "last line no newline");
+    }
 
     // 「停止」按钮要能真的停下正在跑的脚本。
     //
@@ -528,4 +1230,52 @@ mod tests {
         }
         assert!(!kill_current(), "没有子进程时应该返回 false");
     }
+    // ── v1.40.10 云端端点：DPAPI 往返 + 存取 ──
+    #[test]
+    fn cloud_eps_roundtrip() {
+        let secret = "sk-abcdef0123456789abcdef0123456789";
+        let ct = dpapi_enc(secret.as_bytes()).expect("DPAPI 加密不该失败");
+        assert_ne!(ct, secret.as_bytes(), "密文不能等于明文");
+        let pt = dpapi_dec(&ct).expect("DPAPI 解密不该失败");
+        assert_eq!(String::from_utf8_lossy(&pt), secret);
+
+        // hex 编解码往返
+        assert_eq!(from_hex(&to_hex(secret.as_bytes())).unwrap(), secret.as_bytes());
+        assert!(from_hex("abc").is_none(), "奇数字节应判无效");
+        assert!(from_hex("zz").is_none(), "非 hex 应判无效");
+
+        // 名字提取
+        assert_eq!(cloud_name_of("https://api.deepseek.com/v1"), "api.deepseek.com");
+        assert_eq!(cloud_name_of("http://127.0.0.1:8080/v1"), "127.0.0.1:8080");
+        assert_eq!(cloud_name_of(""), "未命名");
+    }
+
+    // 端到端：真写盘 + 真读回（不是只测内存）
+    #[test]
+    fn cloud_eps_file_roundtrip() {
+        let base = "https://api.example-test.com/v1";
+        let model = "test-model-x";
+        let key = "sk-file-roundtrip-1234567890";
+        let _ = std::fs::remove_file(cloud_path());
+        assert!(cloud_upsert(base, model, key), "写盘应成功");
+        assert!(cloud_path().exists(), "cloud_eps.tsv 应已生成");
+
+        let list = cloud_load();
+        let hit = list.iter().find(|e| e.base == base).expect("应能读回刚存的地址");
+        assert_eq!(hit.model, model);
+        assert_eq!(hit.key, key, "密钥应能解回原文");
+        assert!(!hit.key_locked, "本机应能解锁");
+
+        // 覆盖同 base 不应产生两条
+        assert!(cloud_upsert(base, "m2", "sk-second"));
+        let list2 = cloud_load();
+        assert_eq!(list2.iter().filter(|e| e.base == base).count(), 1, "同地址应覆盖不重复");
+        assert_eq!(list2.iter().find(|e| e.base == base).unwrap().key, "sk-second");
+
+        // 删除
+        assert!(cloud_remove(base));
+        assert!(cloud_load().iter().all(|e| e.base != base));
+        let _ = std::fs::remove_file(cloud_path());
+    }
+
 }

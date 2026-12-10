@@ -1,8 +1,8 @@
 {
-  "version": "1.40.7",
-  "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.40.7/ASMR-Translator-Setup_v1.40.7.exe",
-  "page": "https://github.com/T2887/asmr-translator/releases/tag/v1.40.7",
-  "notes": "全量模式的假字幕再压一轮：舔耳、接吻、呼吸这些没人说话的地方，模型凭空编出来的字幕会被清掉。\n\n- 字幕复核改成并行，长音频的处理时间少一半\n- 1~2 秒的短段也纳入复核，之前这类最容易漏\n- 复核引擎自己没把握时，直接判为幻觉\n\n安装包约 130 MB。",
+  "version": "1.7",
+  "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.7/ASMR-Translator-Setup_v1.7.exe",
+  "page": "https://github.com/T2887/asmr-translator/releases/tag/v1.7",
+  "notes": "这一版把字幕切成更短、更贴嘴型，长素材跑起来也不再忽快忽慢。\n\n## 改了什么\n\n- **字幕跟得上嘴**：断句改成按词级切，超过 8 秒的长字幕几乎清零（实测四类素材从 314 条降到 4 条），每行从 2.9~5.9 秒缩到 1.7~2.8 秒。\n- **碎句自动并**：只剩一两个字的行少了一半（171 → 100），合并后总字数不变。\n- **进度按真实段数走**：每一段都报「第几段/共几段」，长素材不再走走停停。\n- **翻译按块走（默认开）**：同样质量下快 38%~82%；模型吐坏 JSON 会逐对修复，丢行率从 4% 降到 0.4%，失败的行保留日文原文并在结尾报数量。\n- **自检只写日志**：识别空返回、复读、密度异常会记到 `3asr\\<文件名>.lowconf.txt`，不影响出片。\n\n**可选**：设置 `ASMR_ASS=1` 可多出一份 `.ass` 字幕。\n\n模型和运行环境没变，老用户只下这 60 MB 主程序包。",
   "runtime_patch": {
     "version": "1.30.0",
     "url": "https://github.com/T2887/asmr-translator/releases/download/v1.30.0/ASMR-RuntimePatch_v1.30.0.exe",

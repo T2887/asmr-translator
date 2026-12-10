@@ -24,6 +24,7 @@ mod softsub;
 mod proofread;
 mod cancel;
 mod subscan;
+mod model_patch;
 mod updater;
 mod worker;
 
@@ -142,6 +143,27 @@ struct App {
     /// 关着 → 退回旧行为，只靠 VAD 边界 + whisper 自己的输出，快但更容易留假字幕。
     /// 默认【开】：准确度优先，这也是一直以来的默认行为。
     human_gate: bool,
+    /// ★ v1.40.9：云端模式的翻译端点（地址 / 模型名 / 密钥）。
+    ///
+    /// 只存在本次运行的内存里，不落盘 —— 密钥写文件要额外做 DPAPI
+    /// 加密和「怎么安全删除」，先不做；重启后输入一次即可。
+    llm_base: String,
+    llm_model: String,
+    llm_key: String,
+    /// ★ v1.40.10：已存的云端端点（地址/模型/密钥三件套）。密钥在盘上是
+    /// Windows DPAPI 密文，只有本机本账户解得开，见 backend::cloud_load。
+    cloud_eps: Vec<backend::CloudEp>,
+    /// 下拉当前选中的下标（越界就当没选）
+    cloud_sel: usize,
+    /// 「保存」按下去后 2 秒内按钮文字变「已保存 ✓」，
+    /// 不然用户点了看不出反应（日志区常被别的内容顶掉）。
+    cloud_saved_at: Option<std::time::Instant>,
+    /// 云端提示词：0=ASMR 专用（默认）1=通用 2=自定义
+    llm_prompt_mode: usize,
+    llm_prompt_text: String,
+    /// 兼容模式的运行设备（v1.40.10）。空串 = 自动（按 pick_device 的老规则挑）；
+    /// "Vulkan0"/"Vulkan1" = 用户在下拉里指定；"none" = 强制 CPU。
+    llama_dev: String,
     /// 首帧按显示器尺寸校准过窗口大小了吗（只做一次）
     sized_to_screen: bool,
     /// 上一帧「标题区 + 环境卡」占掉的高度（用它算卡片高度，避免同帧自我反馈）
@@ -222,7 +244,7 @@ struct App {
     /// 纯 CPU 1388ms/句 vs 核显 2752ms/句，慢 2 倍）。用户不知道这件事，
     /// 只会觉得「这软件怎么这么卡」。实测比推断可靠，所以开跑前实测一次，
     /// 用数据说服用户，并让他自己决定。
-    bench_prompt: Option<(f64, f64, String)>,
+    bench_prompt: Option<(String, f64, f64, String)>,
     /// 用户选了「换成纯 CPU」/「保持核显」→ 记下来别再问。
     force_cpu_device: bool,
     /// ★ v1.30.3：测速弹窗的倒计时终点。
@@ -252,6 +274,12 @@ struct App {
     stage: usize,
     done_stages: usize,
     stage_frac: f64,
+    /// ★ v1.5.1（m40585）：本步已经跑得比预估久。
+    ///   第 3 步「分离人声」没有 tqdm 输出，进度靠「已用 / 预估」冒充，
+    ///   一旦超预估，frac 被 clamp 到 0.95 就永久停住（总进度 48%）。
+    ///   这个标志让界面把 ETA 换成「已超出预估，仍在处理」，
+    ///   而不是拿 stage_used*0.5 瞎猜一个永远等不到的剩余时间。
+    step_overrun: bool,
     started_at: Option<std::time::Instant>,
     current_action: String,
 
@@ -287,13 +315,16 @@ struct App {
     /// 检查是否已经跑过一次（避免每帧重复发起）
     update_checked: bool,
     /// 下载线程的接收端
-    download_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    download_rx: Option<std::sync::mpsc::Receiver<Result<(std::path::PathBuf, Option<std::path::PathBuf>), String>>>,
     /// 下载进度：(已下载字节, 总字节)
     download_progress: Arc<Mutex<(u64, Option<u64>)>>,
     /// 点「取消」时置 true，下载线程轮询到就杀掉 curl
     download_cancel: Arc<AtomicBool>,
     /// 下好的安装包路径（等用户点「立即安装」）
     downloaded: Option<std::path::PathBuf>,
+    /// 一起下好的翻译模型包（v1.5 起）。
+    /// 只有「本地没有新模型」时才会有值，装完即用。
+    downloaded_model: Option<std::path::PathBuf>,
     /// 更新相关的提示文字（检查失败 / 下载失败都写这儿，显示在横幅里）
     update_msg: Option<String>,
 }
@@ -331,6 +362,20 @@ impl Default for App {
             jpn_separate: false,
             // ★ 默认开：和以前的默认行为一致（一直都会做 Haas 复核）。
             human_gate: true,
+            // 云端端点默认空着，用户切到云端模式时自己填。
+            // ★ 用户反馈「明明填了却说没填」：占位符不是值，必须真的写进去
+            // 新装用户打开时这三项必须是空的，只靠 hint_text 的浅色示例做引导；
+            // 预填真值会让人以为已经在用某个服务商了（m38821 反馈）。
+            llm_base: String::new(),
+            llm_model: String::new(),
+            llm_key: String::new(),
+            // 启动时把上次存的端点读回来（读不动就是空列表，不影响使用）
+            cloud_eps: backend::cloud_load(),
+            cloud_sel: 0,
+            cloud_saved_at: None,
+            llm_prompt_mode: 0,
+            llm_prompt_text: String::new(),
+            llama_dev: String::new(),
             sized_to_screen: false,
             used_prev: 0.0,
             body_total_smooth: 0.0,
@@ -379,6 +424,7 @@ impl Default for App {
             stage: 0,
             done_stages: 0,
             stage_frac: 0.0,
+            step_overrun: false,
             started_at: None,
             current_action: String::new(),
             stage_secs: Vec::new(),
@@ -399,6 +445,7 @@ impl Default for App {
             download_progress: Arc::new(Mutex::new((0, None))),
             download_cancel: Arc::new(AtomicBool::new(false)),
             downloaded: None,
+            downloaded_model: None,
             update_msg: None,
         }
     }
@@ -636,7 +683,7 @@ impl App {
         if self.sub_fmt.want_ass() && !dir.join(format!("{stem}.chs.ass")).is_file() {
             return false;
         }
-        let want_jpn = self.jpn_sub && self.jpn_separate && matches!(self.mode, RunMode::Compat);
+        let want_jpn = self.jpn_sub && self.jpn_separate && self.compat_like();
         if want_jpn && !dir.join(format!("{stem}.jpn.srt")).is_file() {
             return false;
         }
@@ -694,11 +741,21 @@ impl App {
         pipeline::stages(self.mode).len()
     }
 
+    /// 兼容类模式：都走「独立引擎转写 + 轻量翻译」这条流水线，不碰 CUDA。
+    ///
+    /// ★ 新增模式时凡是判断「是不是兼容模式」的地方都用它，不要直接
+    ///   写 matches!(.., RunMode::Compat) —— 否则新模式必漏一处，表现为
+    ///   「日文字幕开关灰了但后端仍在生成」这类静默不一致。
+    fn compat_like(&self) -> bool {
+        matches!(self.mode, RunMode::Compat | RunMode::Cloud)
+    }
+
     fn mode_name(&self) -> &'static str {
         match self.mode {
             RunMode::Full => "全量模式",
             RunMode::Lite => "精简模式",
             RunMode::Compat => "兼容模式",
+            RunMode::Cloud => "云端模式",
         }
     }
 
@@ -723,13 +780,14 @@ impl App {
         match self.mode {
             RunMode::Full => self.vram_free_gb >= 5.0,
             RunMode::Lite => self.vram_free_gb >= 3.0,
-            RunMode::Compat => true,
+            // 兼容 / 云端都不走 CUDA 主流水线，不限显存。
+            RunMode::Compat | RunMode::Cloud => true,
         }
     }
 
     /// 轻量刷新 NVIDIA 当前空余显存（不导入 torch，不阻塞 UI）。
     fn refresh_free_vram_before_start(&mut self) {
-        if !self.has_gpu || matches!(self.mode, RunMode::Compat) {
+        if !self.has_gpu || self.compat_like() {
             self.pending_start_after_vram = true;
             return;
         }
@@ -761,6 +819,23 @@ impl App {
             self.push_log("[提示] 文件列表是空的，先用「添加文件」选几个");
             return;
         }
+        // 云端模式的端点/模型必须填齐：两个都空会静默退回本地 1.8B（用户会以为在用
+        // 云端却什么都没变），只填一个则 light_translate 直接报错退出。
+        if matches!(self.mode, RunMode::Cloud) {
+            // ★ 用户反馈「明明框里有字却说没填」：框里显示的可能是 hint_text 占位符，
+            //   值为空。这里不再拦，直接补默认值让它跑起来 —— 拦下来只会让人困惑。
+            if self.llm_base.trim().is_empty() {
+                self.llm_base = "https://api.deepseek.com/v1".to_string();
+                self.push_log("[云端] 地址是空的，按默认 https://api.deepseek.com/v1 走");
+            }
+            if self.llm_model.trim().is_empty() {
+                self.llm_model = "deepseek-chat".to_string();
+                self.push_log("[云端] 模型名是空的，按默认 deepseek-chat 走");
+            }
+            if self.llm_key.trim().is_empty() {
+                self.push_log("[云端] 密钥是空的，多数服务商会在这一步拒绝；先试着跑");
+            }
+        }
         // 运行环境（env\python.exe）是整条流水线的前提。既没有内置环境、也没通过
         // ASMR_PYTHON 指定时，config::python_exe() 会退回裸名字 "python" 交给 PATH
         // 解析 —— 在没装 Python 的机器上会命中微软商店的占位 stub，子进程退出码
@@ -782,7 +857,7 @@ impl App {
         }
         // 点击开始时先轻量刷新一次 nvidia-smi；设备检测时的快照可能早已过期。
         // 刷新完成后 pump() 会把 pending_start_after_vram 置上，再进来继续。
-        if self.has_gpu && !matches!(self.mode, RunMode::Compat) && !self.pending_start_after_vram {
+        if self.has_gpu && !self.compat_like() && !self.pending_start_after_vram {
             self.refresh_free_vram_before_start();
             return;
         }
@@ -937,6 +1012,7 @@ impl App {
         self.stage = 0;
         self.done_stages = 0;
         self.stage_frac = 0.0;
+        self.step_overrun = false;
         self.elapsed = 0;
         self.started_at = Some(std::time::Instant::now());
         // 进度 / ETA 的样本全部作废，重新开始积累
@@ -951,18 +1027,21 @@ impl App {
         let out = self.out_dir.clone();
         // 日文字幕只有兼容模式能产出（别的模式没有日文原文），
         // 界面里非兼容模式下这个框本来就是灰的，这里再兜一层。
-        backend::set_jpn_sub(self.jpn_sub && matches!(self.mode, RunMode::Compat));
-        backend::set_jpn_separate(
-            self.jpn_sub
-                && self.jpn_separate
-                && matches!(self.mode, RunMode::Compat),
-        );
+        backend::set_jpn_sub(self.jpn_sub && self.compat_like());
+        backend::set_jpn_separate(self.jpn_sub && self.jpn_separate && self.compat_like());
         // ★ 人声复核只对全量/精简有效（兼容模式走 Haas 转写 + 翻译，没有这道闸）。
         //   兼容模式下界面那个勾也是灰的，这里再兜一层：
         //   兼容模式一律传「开」，避免它读到用户在上一个模式里关掉的残留值。
-        backend::set_speech_gate(
-            self.human_gate || matches!(self.mode, RunMode::Compat),
-        );
+        backend::set_speech_gate(self.human_gate || self.compat_like());
+        // ★ v1.40.9：云端端点（空串 = 走本地模型，所以其它模式传空是安全的）。
+        backend::set_llm(&self.llm_base, &self.llm_key, &self.llm_model);
+        backend::set_llm_prompt(match self.llm_prompt_mode {
+            0 => "asmr",
+            1 => "plain",
+            _ => self.llm_prompt_text.as_str(),
+        });
+        // ★ v1.40.10：兼容模式用哪块 Vulkan 设备跑本地模型。
+        backend::set_llama_device(&self.llama_dev);
         // ★ 测速弹窗的选择同步到后端（决定翻译脚本用不用 Vulkan）
         backend::set_force_cpu(self.force_cpu_device);
         // ★ v1.30.7：开跑前清掉上一轮残留的过程文件（0pre / 1audio / 2vad）。
@@ -1070,6 +1149,10 @@ impl App {
         if !name.is_empty() && !accel.is_empty() {
             return format!("GPU：{}（已启用 {accel}）", plain_device_name(name));
         }
+        if matches!(self.mode, RunMode::Cloud) {
+            // 云端模式：识别跑在 CPU（Haas），翻译在外部端点，两块 GPU 都不占。
+            return "CPU 识别 · 云端翻译（不占显存）".to_string();
+        }
         if self.mode == RunMode::Compat {
             if self.has_gpu && self.vram_free_gb > 0.0 && self.vram_free_gb < 4.0 {
                 let who = plain_device_name(&self.cuda_name);
@@ -1094,7 +1177,10 @@ impl App {
 
     /// 当前该用哪块设备、哪个后端（副标题和「设备状态」共用这一份）
     fn accel(&self) -> (&str, &'static str) {
-        if self.mode == RunMode::Compat {
+        if matches!(self.mode, RunMode::Cloud) {
+            // 云端模式没有本地加速后端可报（识别在 CPU，翻译在云端）。
+            ("", "")
+        } else if self.mode == RunMode::Compat {
             (
                 self.vulkan_name.as_str(),
                 if self.has_vulkan { "Vulkan" } else { "" },
@@ -1229,6 +1315,7 @@ impl App {
         let stage_used = (self.elapsed as f64 - all_done).max(0.0);
         let sp = self.cur_speech.max(0.0);
         let frac_eff = if self.stage_frac > 0.0 {
+            self.step_overrun = false;
             let base = self.stage_frac.clamp(0.0, 1.0);
             // ★ v1.40.9：第 4 步 tqdm 满了之后还有「复核字幕」。
             //
@@ -1248,11 +1335,27 @@ impl App {
             let expected = match st {
                 1 => 25.0,
                 2 => 45.0,
-                3 if sp > 0.0 => (0.062 * sp * 1.2).max(15.0),
+                3 if sp > 0.0 => (0.200 * sp * 1.2).max(15.0),
                 4 if sp > 0.0 => (0.110 * sp * 1.2).max(15.0),
                 _ => 60.0,
             };
-            (stage_used / expected).clamp(0.0, 0.95)
+            self.step_overrun = stage_used > expected;
+            if self.step_overrun {
+                // ★ v1.5.1（m40585）：超预估之后不能钉死在 0.95。
+                //
+                //   实测反馈：精简模式第 3 步「分离人声」在 6GB 卡上
+                //   真实耗时可能是预估的 25 倍（0.062 这个系数是按
+                //   别的机器/别的模型标的）。一旦超时，clamp 就把总进度
+                //   永久锁在 0.14 + 0.36×0.95 = 48%，用户干等一小时
+                //   以为卡死 —— 而实际上进程还活着，GPU 还在满载算。
+                //
+                //   改成渐近爬升：0.95 → 0.995，超得越久越接近上限，
+                //   但绝不越过（100% 仍然只在 Ev::Done 里设）。
+                let over = (stage_used - expected) / expected.max(1.0);
+                0.95 + 0.045 * (1.0 - (-over).exp())
+            } else {
+                (stage_used / expected).clamp(0.0, 0.95)
+            }
         };
         file_prog += W[st - 1] * frac_eff;
         // ★ v1.40.2：封顶 0.97，绝不提前报 100%。
@@ -1313,7 +1416,7 @@ impl App {
         let all_done: f64 = self.stage_secs.iter().map(|v| *v as f64).sum();
         let stage_used = (elapsed - all_done).max(1.0);
         let (sep_opt, asr_opt) = self.cost_rates();
-        let sep_est = sep_opt.unwrap_or(0.0620) * sp;
+        let sep_est = sep_opt.unwrap_or(0.2000) * sp;
         let asr_est = asr_opt.unwrap_or(0.1100) * sp;
         let fixed_first_two = {
             let n = self.stage_secs.len() / 4;
@@ -1413,6 +1516,13 @@ impl App {
 
     /// 「当前文件预估剩余」这一格显示什么。
     fn eta_text(&self) -> String {
+        // ★ v1.5.1（m40585）：本步已经跑得比预估久得多。
+        //   这时候 compute_eta 里 `stage_used * 0.5` 那种「再估一半」的
+        //   瞎猜，会甩出「约 7 分 58 秒」这种永远等不到的假数，
+        //   用户就盯着它一直等。直接说实话：还在跑，但估算已失效。
+        if self.running && self.step_overrun {
+            return "已超出预估，仍在处理".to_string();
+        }
         match self.eta_display {
             Some(s) => {
                 let m = s / 60;
@@ -1510,7 +1620,7 @@ impl App {
 
         // 日文原文只有兼容模式有（`light_asr.py` 写进 2vad）。
         // 全量/精简走 whisper translate，日文在模型内部就没了。
-        let vad = if matches!(self.mode, pipeline::RunMode::Compat) {
+        let vad = if self.compat_like() {
             find_in_2vad(&stem, ".json").filter(|p| {
                 // 别把 .lowconf.json / .vad.json 当成日文原文
                 let n = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
@@ -1876,11 +1986,12 @@ impl App {
                     // ★ v1.30.3：测速结果。只在「建议切 CPU 且差距明显」时才
                     //   弹窗打扰用户 —— 其余情况只写日志。
                     self.push_log(format!(
-                        "[测速] 纯 CPU {:.0} ms/句 · 核显 {:.0} ms/句",
+                        "[测速] 当前 {:.0} ms/句 · 更快 {:.0} ms/句",
                         cpu_ms, vulkan_ms
                     ));
                     if need_prompt && prefer == "cpu" && !self.force_cpu_device {
-                        self.bench_prompt = Some((cpu_ms, vulkan_ms, advice));
+                        self.bench_prompt =
+                            Some((prefer.clone(), cpu_ms, vulkan_ms, advice));
                         self.bench_deadline = Some(
                             std::time::Instant::now()
                                 + std::time::Duration::from_secs(BENCH_WAIT_SEC),
@@ -2800,11 +2911,15 @@ impl App {
         if self.download_rx.is_some() {
             let got = self.download_rx.as_ref().map(|rx| rx.try_recv());
             match got {
-                Some(Ok(Ok(path))) => {
+                Some(Ok(Ok((path, model)))) => {
                     self.download_rx = None;
                     *self.download_progress.lock().unwrap() = (0, None);
                     self.push_log(format!("[更新] 下载完成：{}", path.display()));
+                    if let Some(m) = &model {
+                        self.push_log(format!("[更新] 翻译模型包就绪：{}", m.display()));
+                    }
                     self.downloaded = Some(path);
+                    self.downloaded_model = model;
                     // 下完直接把弹窗拉回前台，让用户点「立即安装」
                     self.show_update_dialog = true;
                     ctx.request_repaint();
@@ -2857,6 +2972,44 @@ impl App {
         self.download_rx = Some(rx);
 
         let url = info.download_url.clone();
+
+        // ★ 翻译模型：能打增量补丁就打补丁（约 713 MB），否则下全量（3.4 GB）。
+        //
+        //   判断「本地是哪个版本」要算 3.4 GB 的 sha256（约 10 秒），不能在 UI 线程做，
+        //   所以这里只把两个候选都传进线程，真正的判断交给后台。
+        let ddir = updater::download_dir(&self.data_dir);
+        let patch_job = info
+            .model_patch
+            .clone()
+            .filter(|p| !p.url.trim().is_empty());
+        let full_job = info.model_pack.as_ref().and_then(|pk| {
+            if pk.url.trim().is_empty() {
+                None
+            } else {
+                let ver = if pk.version.trim().is_empty() {
+                    info.version.clone()
+                } else {
+                    pk.version.clone()
+                };
+                Some((pk.url.clone(), ddir.join(format!("ASMR-ModelPack_v{ver}.exe"))))
+            }
+        });
+        let patch_dest = ddir.join("model_patch.vcdiff");
+        // model_pack 里如果带了目标模型的 sha256，用它精确判断本地是不是已经最新
+        let full_sha = info.model_pack.as_ref().and_then(|p| p.sha256.clone());
+        let wdir = self.work_dir.clone();
+        let want_model = patch_job.is_some() || full_job.is_some();
+        if let Some(p) = &patch_job {
+            self.push_log(format!(
+                "[更新] 翻译模型可增量更新（差分包约 {}），会先判断本地版本能不能直接用",
+                p.size_text()
+            ));
+        } else if let Some((_, p)) = &full_job {
+            self.push_log(format!(
+                "[更新] 一并下载翻译模型包：{}",
+                p.display()
+            ));
+        }
         std::thread::spawn(move || {
             let p2 = prog.clone();
             let res = updater::download_blocking(
@@ -2867,9 +3020,101 @@ impl App {
                 },
                 &|| cancel.load(Ordering::SeqCst),
             );
-            let _ = tx.send(res.map(|_| dest));
+            if let Err(e) = res {
+                let _ = tx.send(Err(e));
+                return;
+            }
+            // 翻译模型：先按 hash 判断本地是哪个版本
+            //   已是最新   → 什么都不做
+            //   正好是补丁 base → 只下约 713 MB 的差分包，本地解码
+            //   其它情况   → 下 3.4 GB 全量模型包
+            let mut model_path = None;
+            let action = match &patch_job {
+                Some(mp) => model_patch::decide(&wdir, mp),
+                // ★ 清单里没有 model_patch（1.6 之前的老清单）时，退回旧判断：
+                //   模型文件存在就当「已是最新」。
+                //   否则只装主程序、模型已是当前版本的用户会被误判成
+                //   「需要全量」，白白重下 3.4 GB。
+                None => {
+                    // 没有增量补丁时，看 model_pack 里有没有目标文件的 sha256：
+                    //   有 → 用 hash 精确判断（能发现「文件在、但内容是旧版」这种情况）
+                    //   没有 → 退回旧的「看文件在不在」
+                    if let Some(exp) = full_sha.as_deref() {
+                        match model_patch::file_sha256(&model_patch::model_path(&wdir)) {
+                            Ok(h) if h == exp.to_ascii_lowercase() => {
+                                model_patch::ModelAction::AlreadyLatest
+                            }
+                            _ => model_patch::ModelAction::NeedFull,
+                        }
+                    } else if updater::has_new_model(&wdir) {
+                        model_patch::ModelAction::AlreadyLatest
+                    } else {
+                        model_patch::ModelAction::NeedFull
+                    }
+                }
+            };
+            let mut do_full = true;
+            if action == model_patch::ModelAction::AlreadyLatest {
+                do_full = false;
+            } else if action == model_patch::ModelAction::Patchable {
+                let mp = patch_job.clone().expect("patch_job 已被上面判定为 Some");
+                let p3 = prog.clone();
+                let r = updater::download_blocking(
+                    &mp.url,
+                    &patch_dest,
+                    move |cur, total| {
+                        *p3.lock().unwrap() = (cur, total);
+                    },
+                    &|| cancel.load(Ordering::SeqCst),
+                );
+                match r {
+                    Err(e) => {
+                        // 差分包下不下来不致命，退回全量
+                        eprintln!("[更新] 差分包下载失败，改用全量模型包：{e}");
+                    }
+                    Ok(()) => match model_patch::apply_patch(&wdir, &patch_dest, &mp, |s| {
+                        eprintln!("[更新] {s}");
+                    }) {
+                        Ok(()) => {
+                            do_full = false;
+                            model_path = Some(patch_dest.clone());
+                        }
+                        Err(e) => {
+                            eprintln!("[更新] 打补丁失败，改用全量模型包：{e}");
+                        }
+                    },
+                }
+            }
+
+            if do_full {
+                if let Some((murl, mdest)) = full_job {
+                    let p3 = prog.clone();
+                    // ★ 模型包 3.14 GB 超过 GitHub Release 单文件 2 GB 上限，
+                    //   所以它发布时分卷（.exe + -N.bin），这里要下全部分卷再拼接。
+                    let r2 = updater::download_split(
+                        &murl,
+                        &mdest,
+                        move |cur, total| {
+                            *p3.lock().unwrap() = (cur, total);
+                        },
+                        &|| cancel.load(Ordering::SeqCst),
+                    );
+                    match r2 {
+                        Ok(_) => model_path = Some(mdest),
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("翻译模型包下载失败：{e}")));
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(Ok((dest, model_path)));
         });
-        self.push_log("[更新] 开始下载安装包…");
+        self.push_log(if want_model {
+            "[更新] 开始下载安装包和翻译模型…"
+        } else {
+            "[更新] 开始下载安装包…"
+        });
     }
 }
 
@@ -3384,7 +3629,7 @@ impl eframe::App for App {
                                     //   全量/精简走 Whisper 的 translate 任务（日语直接进、中文直接出），
                                     //   日文在模型内部就丢掉了 —— 想拿日文得再跑一次识别，
                                     //   那是整批 +50% 的代价，不做。
-                                    let can_jpn = matches!(self.mode, RunMode::Compat);
+                                    let can_jpn = self.compat_like();
                                     if wcheck_enabled(
                                         ui,
                                         self.jpn_sub && can_jpn,
@@ -3428,7 +3673,7 @@ impl eframe::App for App {
                                     //   兼容模式不给选（它本来就靠 Haas 转写，
                                     //   不存在这道额外的闸）。
                                     ui.add_space(6.0);
-                                    let can_gate = !matches!(self.mode, RunMode::Compat);
+                                    let can_gate = !self.compat_like();
                                     if wcheck_enabled(
                                         ui,
                                         self.human_gate && can_gate,
@@ -3499,10 +3744,13 @@ impl eframe::App for App {
                                     //   呼吸感，又不会让右列比左列高出太多。
                                     ui.spacing_mut().item_spacing.y = 10.0;
                                     ui.add_space(2.0);
-                                    let modes: [(RunMode, &str, &str, bool); 3] = [
+                                    // ★ v1.40.9：第四个是云端模式，排在兼容模式下面（用户指定位置）。
+                                    //   复用兼容模式的流水线，只把第 3 步的翻译换成外部端点。
+                                    let modes: [(RunMode, &str, &str, bool); 4] = [
                                         (RunMode::Full, "全量模式", "GTX16系 / RTX20系及以上，显存≥8GB", self.full_ok),
                                         (RunMode::Lite, "精简模式", "GTX16系 / RTX20系及以上，显存≥6GB", self.lite_ok),
                                         (RunMode::Compat, "兼容模式", "GTX10系及更早、非N卡、核显（支持Vulkan加速）", true),
+                                        (RunMode::Cloud, "云端模式", "本地识别 + 云端翻译，不占显存", true),
                                     ];
                                     for (m, title, hint, ok) in modes {
                                         ui.horizontal(|ui| {
@@ -3532,6 +3780,311 @@ impl eframe::App for App {
                                                 RichText::new(hint).size(10.5).color(INK3),
                                             );
                                         });
+                                    }
+
+                                    // ── 云端模式：翻译端点（v1.40.9）──
+                                    //
+                                    // 只在这一模式下出现，平时不占地方。地址填 OpenAI 兼容的 base
+                                    // （DeepSeek / SiliconFlow / Ollama / LM Studio 都行），留空无效。
+                                    if matches!(self.mode, RunMode::Cloud) {
+                                        ui.add_space(6.0);
+                                        let w = (ui.available_width() - 56.0).clamp(150.0, 320.0);
+
+                                        ui.label(RichText::new("地址").size(10.5).color(INK3));
+                                        // ★ 已存配置下拉放在「保存」右侧同一行
+                                        let eps_snap = self.cloud_eps.clone();
+                                        let mut pick_ep: Option<usize> = None;
+                                        let mut del_ep: Option<usize> = None;
+                                        // 地址框 + 保存按钮同一行。按钮走 pill，和底部
+                                        //「开始处理 / 停止 / 暂停」同一个尺寸和圆角，
+                                        // 行内右对齐但左右各留 6px，不再顶到卡片边缘。
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [w - 64.0, 30.0],
+                                                egui::TextEdit::singleline(&mut self.llm_base)
+                                                    .hint_text("https://api.deepseek.com/v1"),
+                                            );
+                                            let just_saved = self
+                                                .cloud_saved_at
+                                                .map(|t| t.elapsed().as_secs_f32() < 2.0)
+                                                .unwrap_or(false);
+                                            if just_saved {
+                                                ui.ctx().request_repaint_after(
+                                                    std::time::Duration::from_millis(300),
+                                                );
+                                            }
+                                            let save_txt = if just_saved { "已保存 ✓" } else { "保存" };
+                                            if pill(ui, save_txt, CARD, CARD_LINE, INK2, true)
+                                                .on_hover_text(
+                                                    "把地址 / 模型 / 密钥存下来，下次点一下就能切回来",
+                                                )
+                                                .clicked()
+                                            {
+                                                if self.llm_base.trim().is_empty() {
+                                                    self.push_log(
+                                                        "[云端] 地址还空着，先填一个再点保存。",
+                                                    );
+                                                } else if backend::cloud_upsert(
+                                                    &self.llm_base,
+                                                    &self.llm_model,
+                                                    &self.llm_key,
+                                                ) {
+                                                    let n = backend::cloud_name_of(&self.llm_base);
+                                                    self.cloud_eps = backend::cloud_load();
+                                                    // 存好之后自动选中刚存的那一条
+                                                    if let Some(k) = self
+                                                        .cloud_eps
+                                                        .iter()
+                                                        .position(|e| e.base == self.llm_base)
+                                                    {
+                                                        self.cloud_sel = k;
+                                                    }
+                                                    self.cloud_saved_at =
+                                                        Some(std::time::Instant::now());
+                                                    self.push_log(format!(
+                                                        "[云端] 已保存「{n}」，密钥已用本机 DPAPI 加密存盘"
+                                                    ));
+                                                } else {
+                                                    self.push_log(
+                                                        "[云端] 保存失败：程序目录写不进去（装在只读位置？）",
+                                                    );
+                                                }
+                                            }
+                                            // 已存的端点：选一个就把三项一起填好
+                                            // ★ v1.40.10：这一栏始终展示，
+                                            //   没存过配置时下拉里是空的。
+                                            {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("已存配置").size(10.5).color(INK3),
+                                                );
+                                                let cur = eps_snap
+                                                    .get(self.cloud_sel)
+                                                    .map(|e| e.name.clone())
+                                                    .unwrap_or_default();
+                                                egui::ComboBox::from_id_salt("cloud_eps")
+                                                    .width(146.0)
+                                                    .selected_text(if cur.is_empty() {
+                                                        "（空）".to_string()
+                                                    } else {
+                                                        cur
+                                                    })
+                                                    .show_ui(ui, |ui| {
+                                                        if eps_snap.is_empty() {
+                                                            ui.label(
+                                                                RichText::new("还没有保存过配置，填好上面三项后点「保存」")
+                                                                    .size(11.0)
+                                                                    .color(INK3),
+                                                            );
+                                                        }
+                                                        // ★ 删除按钮放在每一条里面，
+                                                        //   放在行尾会被误认为“删掉整个配置”。
+                                                        for (i, e) in eps_snap.iter().enumerate() {
+                                                            ui.horizontal(|ui| {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        self.cloud_sel == i,
+                                                                        &e.name,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pick_ep = Some(i);
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new("✕")
+                                                                                .size(11.0)
+                                                                                .color(INK3),
+                                                                        )
+                                                                        .frame(false)
+                                                                        .small(),
+                                                                    )
+                                                                    .on_hover_text("删掉这一条")
+                                                                    .clicked()
+                                                                {
+                                                                    del_ep = Some(i);
+                                                                }
+                                                            });
+                                                        }
+                                                    });
+                                            }
+                                        });
+                                        if let Some(i) = del_ep {
+                                            if let Some(e) = eps_snap.get(i) {
+                                                let nm = e.name.clone();
+                                                let base = e.base.clone();
+                                                if backend::cloud_remove(&base) {
+                                                    self.cloud_eps = backend::cloud_load();
+                                                    self.cloud_sel = 0;
+                                                    self.push_log(format!(
+                                                        "[云端] 已删除配置「{nm}」"
+                                                    ));
+                                                } else {
+                                                    self.push_log(
+                                                        "[云端] 删除失败：文件写不进去",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(i) = pick_ep {
+                                            self.cloud_sel = i;
+                                            let e = eps_snap[i].clone();
+                                            self.llm_base = e.base.clone();
+                                            self.llm_model = e.model.clone();
+                                            if e.key_locked {
+                                                self.llm_key.clear();
+                                                self.push_log(format!(
+                                                    "[云端] 「{}」的密钥在这台机上解不开（换了电脑或账户？），重新填一次再点保存。",
+                                                    e.name
+                                                ));
+                                            } else {
+                                                self.llm_key = e.key.clone();
+                                                self.push_log(format!("[云端] 已切换到「{}」", e.name));
+                                            }
+                                        }
+                                        ui.label(RichText::new("模型").size(10.5).color(INK3));
+                                        ui.add_sized(
+                                            [w - 64.0, 30.0],
+                                            egui::TextEdit::singleline(&mut self.llm_model).hint_text("deepseek-chat"),
+                                        );
+                                        ui.label(RichText::new("密钥").size(10.5).color(INK3));
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [w - 64.0, 30.0],
+                                                egui::TextEdit::singleline(&mut self.llm_key)
+                                                    .password(true)
+                                                    .hint_text("sk-..."),
+                                            );
+                                            // ★ 用户反馈「密钥复制不进去」：egui 的 Ctrl+V 要靠
+                                            //  winit 把按键翻成 Event::Paste，中间任一环掉链子就
+                                            //  静默失败。这里给一个直读系统剪贴板的按钮兜底。
+                                            if pill(ui, "粘贴", CARD, CARD_LINE, INK2, true)
+                                                .on_hover_text("直接从系统剪贴板读进来（比 Ctrl+V 稳）")
+                                                .clicked()
+                                            {
+                                                let t = backend::clipboard_text().trim().to_string();
+                                                if t.is_empty() {
+                                                    self.push_log("[云端] 剪贴板里没有文本。");
+                                                } else {
+                                                    self.llm_key = t;
+                                                    self.push_log("[云端] 密钥已从剪贴板填入。");
+                                                }
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.label(RichText::new("提示词").size(10.5).color(INK3));
+                                            egui::ComboBox::from_id_salt("llm_prompt_mode")
+                                                .width(132.0)
+                                                .selected_text(
+                                                    ["ASMR 专用", "通用", "自定义"]
+                                                        [self.llm_prompt_mode.min(2)],
+                                                )
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut self.llm_prompt_mode, 0, "ASMR 专用（推荐）",
+                                                    );
+                                                    ui.selectable_value(&mut self.llm_prompt_mode, 1, "通用");
+                                                    ui.selectable_value(&mut self.llm_prompt_mode, 2, "自定义");
+                                                });
+                                        });
+
+                                        if self.llm_prompt_mode == 2 {
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.llm_prompt_text)
+                                                    .desired_width(w)
+                                                    .desired_rows(3)
+                                                    .hint_text("自己写一段 system 提示词…"),
+                                            );
+                                        }
+
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "只发字幕文本，不上传音频；点「保存」后密钥以本机 DPAPI 密文存盘",
+                                            )
+                                            .size(10.0)
+                                            .color(INK3),
+                                        );
+                                    }
+
+                                    // ── 兼容模式：运行设备（v1.40.10）──
+                                    //
+                                    // 兼容模式默认由 pick_device() 自动挑设备
+                                    // （非 N 卡独显 → 核显 → N 卡兜底 → CPU）。
+                                    // 但每台机器的取舍不一样：有人想让核显干活、
+                                    // 把显卡让给别的任务，有人宁可借 N 卡换速度。
+                                    // 所以给一个下拉，选「自动」还是走那套老规则。
+                                    if matches!(self.mode, RunMode::Compat) {
+                                        backend::probe_devices_async();
+                                        ui.add_space(6.0);
+                                        let w = (ui.available_width() - 56.0).clamp(110.0, 300.0);
+                                        ui.label(RichText::new("运行设备").size(10.5).color(INK3));
+                                        let devs = backend::vulkan_devices().unwrap_or_default();
+                                        let rec = backend::recommend_device(&devs);
+                                        let auto_name = match &rec {
+                                            Some(id) => devs
+                                                .iter()
+                                                .find(|d| &d.0 == id)
+                                                .map(|d| d.1.clone()),
+                                            None => None,
+                                        };
+                                        let cur = if self.llama_dev.is_empty() {
+                                            match &auto_name {
+                                                Some(nm) => format!("自动（{}）", nm),
+                                                None => "自动（CPU）".to_string(),
+                                            }
+                                        } else if self.llama_dev == "none" {
+                                            "CPU（不用显卡）".to_string()
+                                        } else {
+                                            devs.iter()
+                                                .find(|d| d.0 == self.llama_dev)
+                                                .map(|d| format!("{} · {}", d.0, d.1))
+                                                .unwrap_or_else(|| self.llama_dev.clone())
+                                        };
+                                        egui::ComboBox::from_id_salt("llama_dev")
+                                            .width(w)
+                                            .selected_text(RichText::new(cur).size(12.0))
+                                            .show_ui(ui, |ui| {
+                                                let auto_lbl = match &auto_name {
+                                                    Some(nm) => format!("自动（推荐 {}）", nm),
+                                                    None => "自动（推荐 CPU）".to_string(),
+                                                };
+                                                ui.selectable_value(
+                                                    &mut self.llama_dev,
+                                                    String::new(),
+                                                    auto_lbl,
+                                                );
+                                                for d in &devs {
+                                                    let is_rec = rec.as_deref() == Some(d.0.as_str());
+                                                    let lbl = format!(
+                                                        "{} · {}（{:.1} GB 空闲）{}",
+                                                        d.0,
+                                                        d.1,
+                                                        d.3 as f32 / 1024.0,
+                                                        if is_rec { "  ★" } else { "" }
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut self.llama_dev,
+                                                        d.0.clone(),
+                                                        lbl,
+                                                    );
+                                                }
+                                                ui.selectable_value(
+                                                    &mut self.llama_dev,
+                                                    "none".to_string(),
+                                                    "CPU（不用显卡）",
+                                                );
+                                            });
+                                        ui.label(
+                                            RichText::new(if devs.is_empty() {
+                                                "正在检测可用的 Vulkan 设备…"
+                                            } else {
+                                                "改完要重新开始任务才生效。"
+                                            })
+                                            .size(10.5)
+                                            .color(INK3),
+                                        );
                                     }
                                 });
                             });
@@ -3904,7 +4457,17 @@ impl eframe::App for App {
                             },
                             |ui| {
                             ui.set_min_height(body2);
-                            if self.preview.is_empty() {
+                            // ★ v1.40.10：先算出“要显示的那一份”，再判空。
+                            //   旧版拿 self.preview（当前任务）判空，
+                            //   下一个任务一开跑 Ev::FileStart 就把它清了，
+                            //   于是选中旧任务也显示“（等待开始）”。
+                            let hist: Option<&Vec<String>> = self
+                                .sel_idx
+                                .filter(|i| *i != self.cur_idx)
+                                .and_then(|i| self.files.get(i))
+                                .map(|f| &f.preview);
+                            let lines: &Vec<String> = hist.unwrap_or(&self.preview);
+                            if lines.is_empty() {
                                 inner_panel(ui, |ui| {
                                     let size = egui::vec2(
                                         ui.available_width(),
@@ -3915,9 +4478,13 @@ impl eframe::App for App {
                                         Layout::centered_and_justified(egui::Direction::TopDown),
                                         |ui| {
                                             ui.label(
-                                                RichText::new("（等待开始）")
-                                                    .size(12.0)
-                                                    .color(INK3),
+                                                RichText::new(if hist.is_some() {
+                                                    "（这个任务还没有字幕预览）"
+                                                } else {
+                                                    "（等待开始）"
+                                                })
+                                                .size(12.0)
+                                                .color(INK3),
                                             );
                                         },
                                     );
@@ -3931,23 +4498,6 @@ impl eframe::App for App {
                                         .auto_shrink([false, false])
                                         .stick_to_bottom(true)
                                         .show(ui, |ui| {
-                                            // ★ v1.30.7：点文件列表可以看别的任务
-                                            //   sel_idx = 正在看的那个（None = 跟随实时）
-                                            //   正在跑的那个仍用 self.preview（它还在长）
-                                            let hist: Option<&Vec<String>> = self
-                                                .sel_idx
-                                                .filter(|i| *i != self.cur_idx)
-                                                .and_then(|i| self.files.get(i))
-                                                .map(|f| &f.preview);
-                                            let lines: &Vec<String> =
-                                                hist.unwrap_or(&self.preview);
-                                            if hist.is_some() && lines.is_empty() {
-                                                ui.label(
-                                                    RichText::new("（这个任务没有留下字幕预览）")
-                                                        .size(12.0)
-                                                        .color(INK3),
-                                                );
-                                            }
                                             for s in lines {
                                                 ui.label(RichText::new(s).size(12.5).color(INK2));
                                                 ui.add_space(2.0);
@@ -4570,14 +5120,17 @@ impl eframe::App for App {
                 }
                 if do_install {
                     if let Some(p) = self.downloaded.clone() {
-                        match updater::run_installer(&p) {
+                        // ★ 走批处理链：主程序包会 /CLOSEAPPLICATIONS 杀掉本进程，
+                        //   所以「装模型包 → 重开程序」必须交给独立的 .bat。
+                        let exe = std::env::current_exe().unwrap_or_default();
+                        let model = self.downloaded_model.clone();
+                        match updater::run_update_chain(&p, model.as_deref(), &exe) {
                             Ok(()) => {
-                                self.push_log("[更新] 安装程序已启动，本程序即将退出");
-                                // 安装包会带 /CLOSEAPPLICATIONS 关掉我们，这里主动退也行
+                                self.push_log("[更新] 更新脚本已启动，本程序即将退出");
                                 std::process::exit(0);
                             }
                             Err(e) => {
-                                self.push_log(format!("[更新] 启动安装程序失败：{e}"));
+                                self.push_log(format!("[更新] 启动更新失败：{e}"));
                                 self.update_msg = Some(format!("{e}，请手动运行：{}", p.display()));
                             }
                         }
@@ -4690,7 +5243,7 @@ impl eframe::App for App {
         // （实测 1388ms vs 2752ms）。用户不知道这件事，只会觉得
         // "这软件怎么这么卡"。实测数据比推断可靠，所以开跑前测一次，
         // 用数字说服，让他自己决定。
-        if let Some((_cpu_ms, _vk_ms, advice)) = self.bench_prompt.clone() {
+        if let Some((prefer, _cpu_ms, _vk_ms, advice)) = self.bench_prompt.clone() {
             let mut do_switch = false;
             let mut do_keep = false;
             // 倒计时：到点还没点就自动切到更快的纯 CPU。
@@ -4721,7 +5274,7 @@ impl eframe::App for App {
                 .show(&ctx, |ui| {
                     ui.set_width(420.0);
                     ui.label(
-                        RichText::new("核显比纯 CPU 更慢")
+                        RichText::new("发现更快的设备")
                             .size(18.0)
                             .color(INK)
                             .family(FontFamily::Name("bold".into())),
@@ -4737,27 +5290,24 @@ impl eframe::App for App {
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(
-                            "为什么：这个模型参数不多，核显每算一点都要把模型数据从内存\
-                             搬过去，搬运的开销超过了核显本身省下的时间。模型越大核显才越\
-                             占优势，这种小模型往往是纯 CPU 更快。",
+                            "刚才把本机的几块显卡和纯 CPU 各跑了一遍，\
+                             这一台设备不是最快的。换成更快的那个，整批翻译\
+                             可能省下不少时间。",
                         )
                         .size(12.5)
                         .color(INK2),
                     );
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "要转换成纯 CPU 推理吗？切换后可能省下不少时间，\
-                             具体取决于你的素材长度分布。",
-                        )
-                        .size(12.5)
-                        .color(INK3),
+                        RichText::new("要换吗？只在本次运行生效。")
+                            .size(12.5)
+                            .color(INK3),
                     );
                     if deadline_on {
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(format!(
-                                "{remain_secs} 秒后自动切换到纯 CPU（更快）。"
+                                "{remain_secs} 秒后自动切换到更快的设备。"
                             ))
                             .size(12.0)
                             .color(ACCENT_DEEP),
@@ -4766,12 +5316,12 @@ impl eframe::App for App {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if pill(ui, "换成纯 CPU（更快）", ACCENT_DEEP, ACCENT_DEEP,
+                        if pill(ui, "切换到更快的设备", ACCENT_DEEP, ACCENT_DEEP,
                                 Color32::WHITE, true).clicked()
                         {
                             do_switch = true;
                         }
-                        if pill(ui, "继续用核显", CARD, CARD_LINE, INK2, true).clicked() {
+                        if pill(ui, "继续用当前设备", CARD, CARD_LINE, INK2, true).clicked() {
                             do_keep = true;
                         }
                     });
@@ -4779,16 +5329,21 @@ impl eframe::App for App {
             if do_switch {
                 // 点按钮和超时都走这里：用后缀区分，脚本的日志才不会
                 // 把「超时兜底」写成「按你的选择」。
-                bench_write_choice(if self.bench_deadline.is_some() {
-                    "cpu:auto"
+                let _pick = if self.bench_deadline.is_some() {
+                    format!("{prefer}:auto")
                 } else {
-                    "cpu"
-                });
-                self.force_cpu_device = true;
-                backend::set_force_cpu(true);
+                    prefer.clone()
+                };
+                bench_write_choice(&_pick);
+                if prefer == "cpu" {
+                    self.force_cpu_device = true;
+                    backend::set_force_cpu(true);
+                    self.push_log("[测速] 已切换到纯 CPU（本次立即生效）");
+                } else {
+                    self.push_log("[测速] 已切换到更快的显卡设备（本次立即生效）");
+                }
                 self.bench_prompt = None;
                 self.bench_deadline = None;
-                self.push_log("[测速] 已切换到纯 CPU（本次立即生效）");
             }
             if do_keep {
                 bench_write_choice("vulkan");

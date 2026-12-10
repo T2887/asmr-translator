@@ -1070,7 +1070,7 @@ impl AppUi {
                 1 => 25.0,
                 2 => 45.0,
                 // 分离 0.062 秒/秒语音、识别 0.11 秒/秒语音（19 个文件的实测中位）
-                3 if sp > 0.0 => (0.062 * sp * 1.2).max(15.0),
+                3 if sp > 0.0 => (0.200 * sp * 1.2).max(15.0),
                 4 if sp > 0.0 => (0.110 * sp * 1.2).max(15.0),
                 _ => 60.0,
             };
@@ -1143,7 +1143,7 @@ impl AppUi {
         // 识别成本率的实测范围 0.033~0.246，跨度很大，但默认值取 0.11
         // 比原来的 0.081 更接近真实值 —— 原来偏小导致 asr_est 小于
         // 实际已用时间，left 被压成 0，界面卡在 TAIL=10 秒不动。
-        let sep_rate = sep_rate_opt.unwrap_or(0.0620);
+        let sep_rate = sep_rate_opt.unwrap_or(0.2000);
         let asr_rate = asr_rate_opt.unwrap_or(0.1100);
 
         let sp = self.cur_speech.max(0.0);

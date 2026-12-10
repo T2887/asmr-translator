@@ -154,11 +154,13 @@ class _TransducerBase:
             return ""
 
     def transcribe_ex(self, wav_path):
-        """返回 {text, conf, tokens, timestamps}。
+        """返回 {text, conf, tokens, timestamps, durations}。
 
         conf 是 exp(平均 log 概率)，0~1；空输出时给 0.0。
-        tokens/timestamps 用于在长段内部按停顿切句，长度不一定相等
+        tokens/timestamps/durations 用于在长段内部按停顿切句，长度不一定相等
         （个别实现有 padding），调用方要按 min(len) 截断。
+        durations 是逐 token 时长（秒）；Haas-ja(TDT) 有真实值，
+        SenseVoice/CTC 没有该属性时返回空列表。
         """
         r = self._decode(wav_path)
         text = str(r.text).strip()
@@ -169,12 +171,21 @@ class _TransducerBase:
             conf = 0.0
         toks = list(getattr(r, "tokens", None) or [])
         ts = list(getattr(r, "timestamps", None) or [])
-        n = min(len(toks), len(ts))
+        # ★ P0（字幕短语级切分）：Haas-ja 是 TDT 架构，OfflineRecognitionResult
+        #   原生带 durations（秒，与 tokens/timestamps 等长，是真实时长）。
+        #   SenseVoice / CTC 没有这个属性 → 空列表，下面截断退回 tokens/
+        #   timestamps 两路最小值，旧行为完全不变（durations 返回空列表）。
+        dur = list(getattr(r, "durations", None) or [])
+        if dur:
+            n = min(len(toks), len(ts), len(dur))
+        else:
+            n = min(len(toks), len(ts))
         return {
             "text": text,
             "conf": conf,
             "tokens": toks[:n],
             "timestamps": [float(x) for x in ts[:n]],
+            "durations": [float(x) for x in dur[:n]],
         }
 
 

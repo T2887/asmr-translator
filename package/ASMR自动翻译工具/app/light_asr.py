@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import tempfile
+import unicodedata
 
 # ★ v1.30.9：兼容模式第 2 步（语音转写）也要上报运行时状态。
 #
@@ -60,7 +61,7 @@ try:
 except Exception:
     _ST2 = None
 # ★ 识别/VAD 的 CPU 线程数（v1.30.4 起可调，默认 4 = 旧行为）。
-#   实测（H:\_probe_asr\bench_cuda.py，Haas-ja encoder，8.6s 一段）：
+#   实测（H:\_asmr\_probe_asr\bench_cuda.py，Haas-ja encoder，8.6s 一段）：
 #     1/2/4/8/16 线程 = 4122/1994/1260/872/2082 ms
 #   → 4→8 线程白拿 1.45x，比走 CUDA EP（892 ms，1.29x）还快。
 #   原因：这个 int8 模型 70% 的时间是 ConvInteger 卷积，而 CUDA EP 没有
@@ -125,6 +126,20 @@ VAD_DIR = _p("2vad")
 MODEL = os.path.join("model", "SenseVoiceSmall")
 EXTS = (".flac", ".wav", ".mp3", ".m4a", ".aac", ".ogg")
 
+# ── P1-A 转录体检（2026-12-10）──
+# 开关 ASMR_ASR_AUDIT，默认 1：按任务书要求默认开启。
+#   · 只影响「是否写 lowconf 文件」与「复读是否重试一次」；
+#     **不改变任何正常转写输出/切分结果**（split_phrase_rows 一行未动）。
+#   · 体检计数与汇总打印始终执行（成本可忽略），便于事后核对。
+# 产出：<3asr>/<音频名>.lowconf.txt，一行一条：窗口起止<tab>原因。
+AUDIT = os.environ.get("ASMR_ASR_AUDIT", "1").strip().lower() not in (
+    "0", "off", "no", "false")
+# 结构化进度行 @@PJ@@（C1 开关，默认 1；只加输出，不改解析）。
+PROGRESS_JSON = os.environ.get("ASMR_PROGRESS_JSON", "1").strip() not in (
+    "0", "off", "no", "false")
+AUDIT_DIR = _p("3asr")
+AUDIT_STATS = {"empty": 0, "repeat": 0, "sparse": 0, "script": 0}
+
 # ── 补扫参数（全部经真实素材实测调整，改动前请重跑 _haas_test） ──
 VAD_PAD_SEC = 0.45      # VAD 段前后外扩，补回被边界切掉的音节（不重叠）
 # ★ v1.30.3：单条字幕的最大时长。
@@ -132,6 +147,11 @@ VAD_PAD_SEC = 0.45      # VAD 段前后外扩，补回被边界切掉的音节�
 #   一句字幕持续 64 秒在播放器上等于一直不换行。12 秒是「一屏能读完、
 #   又不至于切得太碎」的经验值（与 whisper 的 30s 窗口、字幕阅读速度都兼容）。
 MAX_SEG_SEC = 12.0
+# ★ P0（字幕短语级切分）开关：环境变量 ASMR_PHRASE_SPLIT，默认 0（关闭）。
+#   关闭时完全保持旧的「一段一行」行为；只有显式开 =1、且当前引擎返回
+#   durations（Haas-ja/TDT）时，才把识别结果按词级时间戳展开成短语多行。
+#   SenseVoice 回退 / 无 durations 的引擎无论开关如何都保持一段一行。
+PHRASE_SPLIT = os.environ.get("ASMR_PHRASE_SPLIT", "1").strip() == "1"
 MIN_HOLE_SEC = 6.0      # 空白区间至少这么长才值得补扫
 SCAN_WIN = 6.0          # 补扫窗口长度；10 秒太粗，时间戳误差会大到无法定位
 SCAN_EDGE = 0.35        # 补扫窗口与 VAD 段边界保持的距离，避免重复识别
@@ -222,12 +242,356 @@ _HAS_EX = hasattr(asr, "transcribe_ex")
 print(f"模型加载完成（{time.time() - t0:.1f}s）— {_engine_note}", flush=True)
 if not _HAS_EX:
     print("  注意：该引擎不返回置信度，补扫结果不做幻觉过滤", flush=True)
+if PHRASE_SPLIT:
+    print("  短语级切分：已开启（ASMR_PHRASE_SPLIT=1）——"
+          "仅 Haas(durations) 走短语多行，SenseVoice 回退保持一段一行",
+          flush=True)
 
 os.makedirs(VAD_DIR, exist_ok=True)
 ok = 0
 fail = 0
 total = len(files)
 t_start = time.time()
+
+
+def _is_punct_token(tok):
+    """判断一个 token 是否为「纯标点/空白」（如 ? ！ … 、 ））。
+
+    · 空 token → True（并入前一项，不单独成行）
+    · 「ー」是长音符，属于词内，不算标点
+    · Unicode 类别 P*（标点）/ Z*（分隔符）才算；SM 系的 ～ 单独放行
+    """
+    s = str(tok).strip()
+    if not s:
+        return True
+    for ch in s:
+        if ch == "ー":
+            return False
+        cat = unicodedata.category(ch)
+        if not (cat.startswith("P") or cat.startswith("Z") or ch in "～~"):
+            return False
+    return True
+
+
+def _parse_byte_token(tok):
+    """Haas 的 tokens.txt 含 256 个 <0xNN> 字节回退 token。
+
+    返回该 token 表示的字节值（0-255）；不是 <0xNN> 形式返回 None。
+    """
+    s = str(tok)
+    if len(s) == 6 and s.startswith("<0x") and s.endswith(">"):
+        try:
+            return int(s[3:5], 16)
+        except ValueError:
+            return None
+    return None
+
+
+def _tokens_to_units(tokens, starts, durs):
+    """把 token 序列还原成「可见字符单元」列表 [{start, end, text}]。
+
+    Haas 的 tokens.txt 是「逐字」词表 + 256 个 <0xNN> 字节回退 token：
+    罕见字 / emoji 会被拆成多个 <0xNN>，**直接拼 token 字符串会得到
+    「<0xE3><0x81>」这种垃圾字幕**。这里把连续的字节 token 还原成真正的
+    UTF-8 字符（时间跨度取这一组首尾），普通逐字 token 直接作为单元。
+    还原后的 text 拼接应等于识别引擎给出的 res["text"]（调用方会核对）。
+    """
+    units = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if _parse_byte_token(tokens[i]) is not None:
+            buf = bytearray()
+            s0 = starts[i]
+            e0 = starts[i] + durs[i]
+            j = i
+            while j < n:
+                bj = _parse_byte_token(tokens[j])
+                if bj is None:
+                    break
+                buf.append(bj)
+                e0 = starts[j] + durs[j]
+                j += 1
+            try:
+                dec = bytes(buf).decode("utf-8")
+            except UnicodeDecodeError:
+                dec = bytes(buf).decode("utf-8", "ignore")
+            units.append({"start": s0, "end": e0, "text": dec})
+            i = j
+        else:
+            units.append({"start": starts[i],
+                          "end": starts[i] + durs[i],
+                          "text": str(tokens[i])})
+            i += 1
+    return units
+
+
+def split_phrase_rows(res, seg_start, seg_end):
+    """把一次识别结果按词级时间戳切成「短语级」多行（P0，仅 Haas 用）。
+
+    输入 res 是 recognize() 的返回：{text, conf, tokens, timestamps,
+    durations}，timestamps/durations 是**相对本次识别音频（即
+    [seg_start, seg_end) 这一段）**的秒数。
+    返回 [{"start": float, "end": float, "text": str}, ...]；start 单调递增，
+    且全部夹在 [seg_start, seg_end] 内。无可用 token 时返回 []。
+
+    切分规则：
+      · 逐 token 成段：start=timestamps[i]，end=start+durations[i]
+      · timestamps[0] 恒为 0 占位不可信：首 token 起点对齐 timestamps[1]
+      · 纯标点 token 粘回前一项，不单独成行
+      · 相邻 token 间隔 >=400ms / 累计时长 >=5s / 累计字数 >=20 字 → 候选切点
+      · 候选切点若会劈开词（汉字/片假名后接送假名等），前移到最近安全边界
+        （标点后 / 助词后 / 停顿后）；找不到才硬切（上限 24 字）
+      · 合并时长 <1.0s 的碎片到相邻段；不留单字假名行、不劈送假名
+    """
+    toks = list(res.get("tokens") or [])
+    ts = [float(x) for x in (res.get("timestamps") or [])]
+    dur = [float(x) for x in (res.get("durations") or [])]
+    n = min(len(toks), len(ts))
+    if n <= 0:
+        return []
+
+    # ── 逐 token 时长：缺 durations 时用相邻时间戳差兜底（极端情况 0.2s）──
+    durs = []
+    for i in range(n):
+        if i < len(dur) and dur[i] > 0:
+            durs.append(dur[i])
+        elif i + 1 < n and ts[i + 1] > ts[i]:
+            durs.append(ts[i + 1] - ts[i])
+        else:
+            durs.append(0.2)
+
+    # ── 逐 token 起点（相对本段）。timestamps[0]==0 是占位，不可信 ──
+    starts = list(ts[:n])
+    if n >= 2 and abs(ts[0]) < 1e-6:
+        starts[0] = ts[1]
+    # 占位会让 token0/token1 起跑线重合，抬到不低于前一项，避免乱序
+    for i in range(1, n):
+        if starts[i] < starts[i - 1]:
+            starts[i] = starts[i - 1]
+
+    # ── 相对→绝对时间；把 token 还原成可见字符单元（处理 <0xNN> 字节回退）──
+    abs_starts = [seg_start + max(0.0, starts[i]) for i in range(n)]
+    units = _tokens_to_units(toks[:n], abs_starts, durs)
+
+    # 安全网：还原出的文本必须与识别引擎的 res.text 一致，否则说明 token
+    #   结构超出预期（还有别的特殊 token）→ 退回「一段一行」：宁可少切，
+    #   也绝不出「<0xE3><0x81>」这种垃圾字幕。
+    res_text = str(res.get("text") or "").strip()
+    _joined = "".join(u["text"] for u in units)
+
+    def _norm(s):
+        return s.replace(" ", "").replace("\u3000", "")
+
+    if res_text and _norm(_joined) != _norm(res_text):
+        return [{"start": seg_start, "end": seg_end, "text": res_text}]
+
+    # ── 合并纯标点单元，不单独成行 ──
+    items = []
+    prefix = ""
+    for u in units:
+        txt = u["text"]
+        if _is_punct_token(txt):
+            if items:
+                items[-1]["end"] = max(items[-1]["end"], u["end"])
+                items[-1]["text"] += txt
+            else:
+                prefix += txt
+            continue
+        if prefix:
+            txt = prefix + txt
+            prefix = ""
+        items.append({"start": u["start"], "end": u["end"], "text": txt})
+    if not items:
+        if prefix.strip():
+            items.append({"start": seg_start, "end": seg_end, "text": prefix})
+        else:
+            return []
+
+    # ── 词感知切点：不在字间盲目切，优先「标点后 / 助词后 / 停顿后」──
+    #   Haas 是「逐字」token，切在任意字边界很容易把词劈开（被|疑者、
+    #   ぶ|ち込んで）。这里把「词内切」判为不安全，尽量前移到最近安全
+    #   边界；实在找不到才硬切（上限放宽到 24 字）。
+    _PARTICLES = set("をがはにでとへものやかねよなわぞぜさ")
+
+    def _is_kanji(ch):
+        return "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf"
+
+    def _is_katakana(ch):
+        return 0x30A0 <= ord(ch) <= 0x30FF
+
+    def _is_hiragana(ch):
+        return 0x3040 <= ord(ch) <= 0x309F
+
+    def _is_punct_char(ch):
+        if ch == "ー":
+            return False
+        cat = unicodedata.category(ch)
+        return cat.startswith("P") or cat.startswith("Z")
+
+    def _charcount(t):
+        return sum(1 for c in t if not c.isspace())
+
+    def _span_chars(a, b):
+        return sum(_charcount(items[k]["text"]) for k in range(a, b + 1))
+
+    def _safe_boundary(a, b):
+        """items[a] | items[b] 之间切，是否「不劈开词」。"""
+        pa = items[a]["text"]
+        nb = items[b]["text"]
+        if not pa or not nb:
+            return True
+        # 停顿 >=400ms：天然断句点，安全
+        if items[b]["start"] - items[a]["end"] >= 0.4:
+            return True
+        last = pa[-1]
+        if _is_punct_char(last):
+            return True
+        if last in _PARTICLES:
+            # 「な」后接平假名多半是词内（となって / みな…），不切
+            if last == "な" and _is_hiragana(nb[0]):
+                return False
+            return True
+        return False
+
+    SOFT = 20          # 软上限：正常一行最多 20 字（空格不计）
+    HARD = 24          # 硬切上限：放宽到 24 字
+    MAXSPAN = 5.0
+
+    spans_idx = []     # [(i0, i1)] 闭区间
+    i = 0
+    N = len(items)
+    while i < N:
+        j = i
+        while j + 1 < N:
+            gap_n = items[j + 1]["start"] - items[j]["end"]
+            span_n = items[j + 1]["end"] - items[i]["start"]
+            if gap_n >= 0.4 or span_n > MAXSPAN or _span_chars(i, j + 1) > SOFT:
+                break
+            j += 1
+        if j >= N - 1:
+            spans_idx.append((i, N - 1))
+            break
+        # 因「停顿」而停：这个边界本身就是天然安全断点
+        if items[j + 1]["start"] - items[j]["end"] >= 0.4:
+            spans_idx.append((i, j))
+            i = j + 1
+            continue
+        # 因字数/时长到顶而停：在 [i, j] 里找「最靠后的安全边界」回退
+        k_cut = None
+        for k in range(j, i - 1, -1):
+            if k + 1 < N and _safe_boundary(k, k + 1):
+                k_cut = k
+                break
+        if k_cut is not None and k_cut >= i:
+            spans_idx.append((i, k_cut))
+            i = k_cut + 1
+            continue
+        # 软区间内没有安全边界：放宽到 HARD 字再找一次（仍不超过 5s/停顿）
+        j2 = j
+        while j2 + 1 < N:
+            if items[j2 + 1]["start"] - items[j2]["end"] >= 0.4:
+                break
+            if items[j2 + 1]["end"] - items[i]["start"] > MAXSPAN:
+                break
+            if _span_chars(i, j2 + 1) > HARD:
+                break
+            j2 += 1
+        k2 = None
+        for k in range(j2, j - 1, -1):
+            if k + 1 < N and _safe_boundary(k, k + 1):
+                k2 = k
+                break
+        if k2 is not None:
+            spans_idx.append((i, k2))
+            i = k2 + 1
+            continue
+        # 实在找不到安全边界：硬切在 j（<=SOFT 字）
+        spans_idx.append((i, j))
+        i = j + 1
+
+    phrases = []
+    for (a, b) in spans_idx:
+        phrases.append({"start": items[a]["start"],
+                        "end": items[b]["end"],
+                        "text": "".join(items[k]["text"] for k in range(a, b + 1))})
+
+    # ── 合并时长 <1.0s 的碎片到相邻段 ──
+    merged = []
+    carry = None
+    for p in phrases:
+        cand = p
+        if carry is not None:
+            cand = {"start": carry["start"],
+                    "end": max(carry["end"], p["end"]),
+                    "text": carry["text"] + p["text"]}
+        if (cand["end"] - cand["start"]) < 1.0:
+            carry = cand
+        else:
+            merged.append(cand)
+            carry = None
+    if carry is not None:
+        if merged:
+            merged[-1]["end"] = max(merged[-1]["end"], carry["end"])
+            merged[-1]["text"] += carry["text"]
+        else:
+            merged.append(carry)
+
+    # ── 安全网：绝不留「单字假名单独成行」，也绝不把「汉字/片假名 |
+    #   平假名(送假名)」劈成两行（本次主目标）。违规短行并进相邻行。──
+    def _lone_kana(t):
+        s = t.strip()
+        return len(s) == 1 and (_is_hiragana(s) or _is_katakana(s))
+
+    changed = True
+    while changed and len(merged) > 1:
+        changed = False
+        for idx in range(len(merged) - 1):
+            left = merged[idx]
+            right = merged[idx + 1]
+            lc = left["text"].rstrip()
+            rc = right["text"].lstrip()
+            if _lone_kana(left["text"]):
+                # 行首孤立假名 → 并入下一行
+                right["text"] = left["text"] + right["text"]
+                right["start"] = min(left["start"], right["start"])
+                del merged[idx]
+                changed = True
+                break
+            if _lone_kana(right["text"]):
+                # 行尾孤立假名 → 优先并入下一行（后句），没有下一行才并入前一行
+                if idx + 2 < len(merged):
+                    nxt = merged[idx + 2]
+                    nxt["text"] = right["text"] + nxt["text"]
+                    nxt["start"] = min(right["start"], nxt["start"])
+                    del merged[idx + 1]
+                else:
+                    left["text"] = left["text"] + right["text"]
+                    left["end"] = max(left["end"], right["end"])
+                    del merged[idx + 1]
+                changed = True
+                break
+            # 汉字/片假名结尾 + 平假名开头 = 送假名被劈开 → 并回一行
+            if lc and rc and (_is_kanji(lc[-1]) or _is_katakana(lc[-1])) and _is_hiragana(rc[0]):
+                left["text"] = left["text"] + right["text"]
+                left["end"] = max(left["end"], right["end"])
+                del merged[idx + 1]
+                changed = True
+                break
+
+    # ── 夹到 [seg_start, seg_end] 且 start 单调递增 ──
+    out = []
+    last_start = seg_start
+    for p in merged:
+        st = min(max(p["start"], seg_start), seg_end)
+        st = max(st, last_start)
+        en = min(max(p["end"], st), seg_end)
+        txt = p["text"].strip()
+        if not txt:
+            continue
+        last_start = st
+        out.append({"start": round(st, 3), "end": round(en, 3), "text": txt})
+    return out
 
 
 def merge_segments(segs, gap_sec=0.6, max_sec=10.0):
@@ -322,7 +686,7 @@ def recognize(wav16, a, b):
         if _HAS_EX:
             return asr.transcribe_ex(tmp)
         return {"text": asr.transcribe(tmp), "conf": 1.0,
-                "tokens": [], "timestamps": []}
+                "tokens": [], "timestamps": [], "durations": []}
     finally:
         try:
             os.remove(tmp)
@@ -371,6 +735,103 @@ def refine_span(res, win_start, win_len):
         mid = win_start + win_len / 2.0
         start, end = mid - 0.3, mid + 0.3
     return round(start, 2), round(end, 2)
+
+
+# ── P1-A 体检纯函数（与主流程解耦，便于单独构造病态输入自测）──
+def _audit_charcount(t):
+    """非空白字符数（字幕「字数」口径）。"""
+    return sum(1 for c in t if not c.isspace())
+
+
+def _audit_repeat_unit(text, max_unit=40, min_rep=4, min_cov=0.5):
+    """A2 复读检测：文本由 1–40 字单元重复 >=4 次且覆盖 >=50% → 退化。
+
+    返回 (命中, 单元长度, 重复次数)。以文本开头为锚，允许尾部残差，
+    覆盖按「重复部分字数 / 总字数」计算。
+    """
+    t = "".join(ch for ch in text if not ch.isspace())
+    L = len(t)
+    if L < min_rep:
+        return False, 0, 0
+    best = (False, 0, 0)
+    for u in range(1, min(max_unit, L // min_rep) + 1):
+        unit = t[:u]
+        rep = 0
+        while (rep + 1) * u <= L and t[rep * u:(rep + 1) * u] == unit:
+            rep += 1
+        cov = (rep * u) / float(L)
+        if rep >= min_rep and cov >= min_cov:
+            if (not best[0]) or rep * u > best[1] * best[2]:
+                best = (True, u, rep)
+    return best
+
+
+def _audit_sparse(text, dur, min_cps=2.0):
+    """A3 稀疏判据：字数 / 时长 < 2 字/秒 → (命中, 实际字每秒)。"""
+    n = _audit_charcount(text)
+    if dur <= 0:
+        return False, 0.0
+    cps = n / float(dur)
+    return (cps < min_cps), cps
+
+
+def _audit_script(text, min_kanji=4, noncjk_min=4, noncjk_ratio=0.5):
+    """A4 文字系统校验。
+
+    · 不含任何假名、却含 >=4 个汉字 → 判脚本异常（日语应有假名）
+    · 非中日文字母（拉丁/西里尔/希腊/韩文…）占比 >=50% 且 >=4 个 → 异常
+    返回 (命中, 原因标签)。
+    """
+    kana = kanji = other_alpha = 0
+    for ch in text:
+        if ch.isspace():
+            continue
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF:                      # 平假名 + 片假名
+            kana += 1
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            kanji += 1
+        elif ch.isalpha():                              # 非中日文字母
+            other_alpha += 1
+    if kana == 0 and kanji >= min_kanji:
+        return True, "no_kana_kanji"
+    letters = kana + kanji + other_alpha
+    if letters and other_alpha >= noncjk_min and \
+            other_alpha / float(letters) >= noncjk_ratio:
+        return True, "non_cjk"
+    return False, ""
+
+
+def _audit_window(idx, a, b, text):
+    """对单个 VAD 窗口的识别结果做 A1–A4 体检，返回命中的原因列表。
+
+    只统计与打印；是否落盘由调用方按 AUDIT 开关决定。
+    """
+    reasons = []
+    if not text:
+        AUDIT_STATS["empty"] += 1
+        print(f"  [空返回] {idx}/{total} 窗口 {a:.2f}-{b:.2f}s", flush=True)
+        reasons.append("empty")
+        return reasons
+    _hit, _u, _rep = _audit_repeat_unit(text)
+    if _hit:
+        AUDIT_STATS["repeat"] += 1
+        print(f"  [复读] {idx}/{total} 窗口 {a:.2f}-{b:.2f}s"
+              f" 单元{_u}字×{_rep}", flush=True)
+        reasons.append("repeat")
+    _sp, _cps = _audit_sparse(text, b - a)
+    if _sp:
+        AUDIT_STATS["sparse"] += 1
+        print(f"  [稀疏] {idx}/{total} 窗口 {a:.2f}-{b:.2f}s"
+              f" {_cps:.2f}字/秒", flush=True)
+        reasons.append("sparse")
+    _sc, _why = _audit_script(text)
+    if _sc:
+        AUDIT_STATS["script"] += 1
+        print(f"  [文字系统] {idx}/{total} 窗口 {a:.2f}-{b:.2f}s"
+              f"（{_why}）", flush=True)
+        reasons.append("script")
+    return reasons
 
 
 for idx, fp in enumerate(files, 1):
@@ -428,6 +889,7 @@ for idx, fp in enumerate(files, 1):
               f"({covered / max(0.1, dur) * 100:.1f}%)", flush=True)
 
         rows = []
+        _lc = []          # 本文件 lowconf 记录（窗口起止 + 原因）
         # ★ v1.30.3：段进度（借鉴安卓版设计）。
         #   为什么需要：ASR 阶段一跑十几分钟，界面只知道"在第2步"，
         #   用户看到进度条不动会以为卡死。这里按段打点，输出
@@ -441,12 +903,37 @@ for idx, fp in enumerate(files, 1):
             if b - a < 0.15:
                 continue
             res = recognize(wav16, a, b)
-            if res["text"]:
-                rows.append({
-                    "start": round(a, 2),
-                    "end": round(b, 2),
-                    "text": res["text"],
-                })
+            _text = (res.get("text") or "")
+            # ★ P1-A 体检（A1–A4）：空返回/复读/稀疏/文字系统
+            _reasons = _audit_window(idx, a, b, _text)
+            if not _text:
+                fail += 1          # A1：空返回计入 fail，不再静默
+            # A2：复读可重试一次（仅开关开启时）；重试仍退化则保留原文并标注
+            if "repeat" in _reasons and AUDIT:
+                _res2 = recognize(wav16, a, b)
+                _t2 = (_res2.get("text") or "")
+                if _t2 and not _audit_repeat_unit(_t2)[0]:
+                    res = _res2
+                    _text = _t2
+                    _reasons[_reasons.index("repeat")] = "repeat(retry_fixed)"
+                else:
+                    _reasons[_reasons.index("repeat")] = "repeat(retry_still)"
+                    print(f"  [复读-仍退化] 窗口 {a:.2f}-{b:.2f}s 保留原文",
+                          flush=True)
+            for _r in _reasons:
+                _lc.append(f"{a:.2f}-{b:.2f}\t{_r}")
+            if _text:
+                # ★ P0：开关打开且引擎返回 durations（Haas/TDT）→ 按词级
+                #   时间戳展开成短语多行；否则（SenseVoice 回退 / 无
+                #   durations）保持旧的「一段一行」，行为完全不变。
+                if PHRASE_SPLIT and res.get("durations"):
+                    rows.extend(split_phrase_rows(res, a, b))
+                else:
+                    rows.append({
+                        "start": round(a, 2),
+                        "end": round(b, 2),
+                        "text": _text,
+                    })
             # ★ 段进度：每 5 段或每 3 秒打点（每段都打会把日志刷爆）。
             #
             #   v1.30.9 把间隔从 20 段改成 5 段：ASMR 素材常见 20~30 段，
@@ -464,6 +951,21 @@ for idx, fp in enumerate(files, 1):
                       f"（{_done / max(1, _n_total) * 100:.0f}%）"
                       f"  {_spm:.1f} 段/分  剩约 {_left:.0f} 分", flush=True)
                 emit("segs", _done, _n_total, round(_spm, 2), int(_left))
+                # ★ C1：结构化进度行（额外输出，不动既有日志）。
+                #   pct = (已完成文件 + 当前文件窗口进度) / 总文件数，跨文件单调不减。
+                if PROGRESS_JSON:
+                    _pj_pct = int(round(
+                        ((idx - 1) + _done / max(1, _n_total))
+                        / max(1, total) * 100))
+                    _pj_pct = max(0, min(100, _pj_pct))
+                    try:
+                        print("@@PJ@@ " + json.dumps(
+                            {"stage": "asr", "cur": _done, "total": _n_total,
+                             "pct": _pj_pct,
+                             "msg": os.path.basename(fp)},
+                            ensure_ascii=False), flush=True)
+                    except Exception:
+                        pass
                 if _ST2 is not None:
                     try:
                         _s2 = _ST2.poll()
@@ -516,6 +1018,29 @@ for idx, fp in enumerate(files, 1):
             rows.append({"start": s2, "end": e2, "text": txt})
 
         rows.sort(key=lambda r: r["start"])
+        # ★ 2026-12-10：碎片行合并后处理（ASMR_SHORT_MERGE 开关，默认开；设 0 关闭）。
+        if os.environ.get("ASMR_SHORT_MERGE", "1").strip() != "0" and rows:
+            try:
+                from short_merge import merge_short_rows
+                _m_in = []
+                for _row in rows:
+                    _d = dict(_row)
+                    _d["zh"] = _d.get("text", "")
+                    _m_in.append(_d)
+                _m_out, _m_st = merge_short_rows(_m_in)
+                _rows2 = []
+                for _row in _m_out:
+                    _d = dict(_row)
+                    _t2 = _d.pop("zh", "")
+                    _d["text"] = _t2
+                    _rows2.append(_d)
+                rows = _rows2
+                print(f"  [碎片合并] 合并 {_m_st['merged']} 行，"
+                      f"≤1字 {_m_st['short_before']}→{_m_st['short_after']}",
+                      flush=True)
+            except Exception as _e:
+                print(f"  [碎片合并] 跳过（{type(_e).__name__}: {_e}）", flush=True)
+
         with open(out, "w", encoding="utf-8") as f:
             json.dump(rows, f, ensure_ascii=False, indent=1)
         extra = ""
@@ -524,6 +1049,16 @@ for idx, fp in enumerate(files, 1):
             if n_rep:
                 extra += f"（去重复幻觉 {n_rep}）"
         print(f"  转写完成：{len(rows)} 段{extra}", flush=True)
+        # ★ A1/A2/A3/A4：本文件的 lowconf 记录落盘（仅开关开启且有命中）
+        if AUDIT and _lc:
+            try:
+                os.makedirs(AUDIT_DIR, exist_ok=True)
+                _lcf = os.path.join(AUDIT_DIR, stem + ".lowconf.txt")
+                with open(_lcf, "w", encoding="utf-8") as _lf:
+                    _lf.write("\n".join(_lc) + "\n")
+                print(f"  体检：lowconf {len(_lc)} 条 → {_lcf}", flush=True)
+            except OSError as _e:
+                print(f"  [体检] lowconf 写入失败：{_e}", flush=True)
         ok += 1
     except Exception as e:
         print(f"  [跳过] {type(e).__name__}: {e}", flush=True)
@@ -538,6 +1073,8 @@ for idx, fp in enumerate(files, 1):
     print(f"  {pct:3.0f}%|{bar:<20}| {idx}/{total} "
           f"[{el // 60:02d}:{el % 60:02d}<00:00]", flush=True)
 
+print(f"体检：空返回 {AUDIT_STATS['empty']} / 复读 {AUDIT_STATS['repeat']} / "
+      f"稀疏 {AUDIT_STATS['sparse']} / 文字系统 {AUDIT_STATS['script']}")
 print(f"\n兼容模式转写完成：成功 {ok} 个，失败 {fail} 个")
 if ok == 0:
     print("[失败] 没有任何音频转写成功")

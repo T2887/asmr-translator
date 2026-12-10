@@ -82,6 +82,23 @@ pub struct UpdateInfo {
     /// 重下 12 GB 全量环境包对老用户太贵，所以单独做一个 490 MB 的补丁包。
     /// 清单里给出版本和地址，程序自己判断「我缺不缺」再决定提示。
     pub runtime_patch: Option<RuntimePatch>,
+    /// ★ v1.5 起：翻译模型包。
+    ///
+    /// 背景：兼容模式的翻译模型从 Hy-MT2-1.8B（1.1 GB）换成
+    /// Gemma-4-E2B 微调版（3.4 GB），而它放在 8.97 GB 的运行环境包里。
+    /// 老用户升级时不该为了一个模型重下整个环境包 —— 所以单独发一个
+    /// 3.4 GB 的模型包，由「立即更新」一起下载、一起静默安装。
+    ///
+    /// 本地已经有新模型的（全新安装环境包的用户）不会用到这一段。
+    pub model_pack: Option<RuntimePatch>,
+    /// ★ v1.5.2 起：模型增量补丁。
+    ///
+    /// 模型每轮微调都重发 3.14 GB 太贵。实测同一个 base model 的两版
+    /// 有 67.68% 字节完全相同，用 xdelta3 做差分只要下 713 MB。
+    ///
+    /// 能不能用这张补丁，取决于本地模型的 sha256 是否等于 `from_hash`；
+    /// 不匹配就走 `model_pack` 全量。详见 `model_patch` 模块。
+    pub model_patch: Option<crate::model_patch::ModelPatch>,
 }
 
 /// 环境包补丁
@@ -95,25 +112,64 @@ pub struct RuntimePatch {
     pub size_mb: u32,
     /// 补丁说明
     pub notes: String,
+    /// 目标文件的 sha256（可选，v1.6 起 model_pack 会带）。
+    ///
+    /// 用来判断「本地是不是已经就是这个包里的东西」——
+    /// 只看文件在不在是不够的：装了 1.5 的用户模型是 v7q，
+    /// 文件存在但内容旧，以前会被误判成「已是最新」而永远不更新。
+    pub sha256: Option<String>,
 }
 
 impl UpdateInfo {
     /// 有没有比 `current` 新
+    ///
+    /// ★ v1.5：版本号规则由用户定 —— 加了功能就 +0.1（1.4 → 1.5），
+    ///   打补丁就 +0.01（1.5 → 1.5.1），**不补尾零**。
+    ///   这种编号按数字逐段比较会出错：1.5 会被判成比 1.40.8 旧（5 < 40），
+    ///   老用户就永远收不到更新提示。
+    ///   服务器的 version.json 永远指向最新发布，所以这里只判「不同」。
     pub fn is_newer_than(&self, current: &str) -> bool {
-        version_cmp(&self.version, current) == std::cmp::Ordering::Greater
+        let (a, b) = (self.version.trim(), current.trim());
+        if a.is_empty() || a == b {
+            return false;
+        }
+        // ★ 只在服务器版本「数值上更新」时提示。
+        //   之前写成「只要和本地不同就提示」，结果本机装 1.5、服务器还是 1.40.8 时，
+        //   弹窗把降级说成「发现新版本 v1.40.8（当前 v1.5）」，纯属误导。
+        //   数值相等但写法不同（1.5 与 1.5.0）也不提示 —— 否则会反复弹同一个窗。
+        version_cmp(a, b) == std::cmp::Ordering::Greater
     }
 }
 
 /// 语义化版本比较（只处理 1 ~ 4 段数字，忽略前面的 v）
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     fn parse(v: &str) -> Vec<u64> {
-        v.trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V')
+        let t = v.trim().trim_start_matches('v').trim_start_matches('V');
+        let mut segs: Vec<String> = t
             .split(|c: char| !c.is_ascii_digit())
             .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<u64>().unwrap_or(0))
-            .collect()
+            .map(|s| s.to_string())
+            .collect();
+        // ★ 归一化老编号：1.40 ~ 1.49 整段都是「1.4」那一代
+        //   （历史上 1.40.8 就是 1.4 的第 8 个补丁）。
+        //   不归一的话 "1.5" 拆成 [1,5]、"1.40.8" 拆成 [1,40,8]，
+        //   逐段比 5 < 40，1.5 就被判成更旧 —— 老用户永远收不到更新提示。
+        //   归一后：1.5 > 1.4 ✓、1.40.8 > 1.40.7 ✓、1.41 与 1.40.8 同代 ✓
+        if segs.len() >= 2 && segs[0] == "1" {
+            if let Ok(minor) = segs[1].parse::<u64>() {
+                if (40..=49).contains(&minor) {
+                    segs[1] = "4".to_string();
+                } else if (50..=59).contains(&minor) && segs[1].len() == 2 {
+                    // ★ "1.5x" 是 1.5 的第 x 个补丁的紧凑写法（"1.51" == "1.5.1"）：
+                    //   老客户端纯数值比较 [1,51] > [1,40,8] 能收到更新；
+                    //   新客户端拆成 [1,5,x] 才不会自己提示自己。
+                    let last = minor % 10;
+                    segs[1] = "5".to_string();
+                    segs.insert(2, last.to_string());
+                }
+            }
+        }
+        segs.iter().map(|s| s.parse::<u64>().unwrap_or(0)).collect()
     }
     let (va, vb) = (parse(a), parse(b));
     let n = va.len().max(vb.len());
@@ -196,7 +252,9 @@ pub fn parse_manifest(raw: &str) -> Option<UpdateInfo> {
         notes: json_str(raw, "notes").unwrap_or_default(),
         download_url,
         mirrors: json_mirrors(raw),
-        runtime_patch: json_runtime_patch(raw),
+        runtime_patch: json_patch_at(raw, "runtime_patch"),
+        model_pack: json_patch_at(raw, "model_pack"),
+        model_patch: json_model_patch(raw),
     })
 }
 
@@ -212,8 +270,9 @@ pub fn parse_manifest(raw: &str) -> Option<UpdateInfo> {
 /// }
 /// ```
 /// 没有这一段（老清单）就返回 None，不报错。
-fn json_runtime_patch(raw: &str) -> Option<RuntimePatch> {
-    let i = raw.find("\"runtime_patch\"")?;
+fn json_patch_at(raw: &str, key: &str) -> Option<RuntimePatch> {
+    let pat = format!("\"{key}\"");
+    let i = raw.find(&pat)?;
     let rest = &raw[i..];
     let l = rest.find('{')?;
     let r = rest.find('}')?;
@@ -226,12 +285,70 @@ fn json_runtime_patch(raw: &str) -> Option<RuntimePatch> {
     if url.trim().is_empty() {
         return None; // 没有地址等于没有补丁
     }
+    let sha = json_str(body, "sha256").unwrap_or_default();
     Some(RuntimePatch {
         version: json_str(body, "version").unwrap_or_default(),
         url,
         size_mb: json_u32(body, "size_mb").unwrap_or(0),
         notes: json_str(body, "notes").unwrap_or_default(),
+        sha256: if sha.trim().is_empty() { None } else { Some(sha) },
     })
+}
+
+/// 解析 `model_patch` 段（v1.5.2 起的模型增量补丁）。
+///
+/// 形状：
+/// ```json
+/// "model_patch": {
+///   "version": "1.5.2",
+///   "from_version": "1.5.1",
+///   "from_hash": "6a2fa800...",
+///   "to_hash": "1234abcd...",
+///   "url": "https://.../model_patch_v151_to_v152.vcdiff",
+///   "size": 747602171,
+///   "sha256": "...",
+///   "notes": "..."
+/// }
+/// ```
+/// `from_hash` / `to_hash` 缺一个就整段作废 —— 没有 base 绑定关系的补丁
+/// 是危险的（历史上换过 base model，错用会得到垃圾文件）。
+fn json_model_patch(raw: &str) -> Option<crate::model_patch::ModelPatch> {
+    let pat = "\"model_patch\"";
+    let i = raw.find(pat)?;
+    let rest = &raw[i..];
+    let l = rest.find('{')?;
+    let r = rest.find('}')?;
+    if r <= l {
+        return None;
+    }
+    let body = &rest[l..=r];
+
+    let url = json_str(body, "url").unwrap_or_default();
+    let from_hash = json_str(body, "from_hash").unwrap_or_default();
+    let to_hash = json_str(body, "to_hash").unwrap_or_default();
+    if url.trim().is_empty() || from_hash.trim().is_empty() || to_hash.trim().is_empty() {
+        return None;
+    }
+    Some(crate::model_patch::ModelPatch {
+        version: json_str(body, "version").unwrap_or_default(),
+        from_hash,
+        to_hash,
+        url,
+        size: json_u64(body, "size").unwrap_or(0),
+        sha256: json_str(body, "sha256").unwrap_or_default(),
+        notes: json_str(body, "notes").unwrap_or_default(),
+    })
+}
+
+/// 取一个 u64 型字段
+fn json_u64(raw: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"");
+    let i = raw.find(&pat)?;
+    let rest = &raw[i + pat.len()..];
+    let colon = rest.find(':')?;
+    let tail = rest[colon + 1..].trim_start();
+    let num: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
 }
 
 /// 取一个整数型字段（`"size_mb": 490` 这种，不带引号）
@@ -391,26 +508,36 @@ fn download_one(
     on_progress: &mut dyn FnMut(u64, Option<u64>),
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let _ = std::fs::remove_file(dest);
+    // ★ 断点续传：上次没下完的接着下。
+    //   3.4 GB 的模型包走代理要几十分钟，断一次从头再来代价太大。
+    //   同一个文件在所有镜像上的字节完全相同，所以换源也能接着前面的偏移下。
+    let have = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let resume = have > 0;
 
-    // 用 curl 的分块输出模式：-s 静默，但保留进度靠我们自己读 stdout 不行，
-    // 所以先拿 Content-Length，再分块写文件。简单起见：整体下载 + 轮询文件大小。
-
-    let mut child = Command::new("curl.exe")
-        .args([
-            "-sS",
-            "-L",
-            "--fail",
-            "--max-time",
-            "600",
-            "-o",
-            &dest.to_string_lossy(),
-            url,
-        ])
+    // ★ 超时策略改了：原来写死 --max-time 600（10 分钟），
+    //   1 MB/s 下 3.4 GB 要 57 分钟，必然被判超时。
+    //   现在只在「速度长期过低」时放弃，总时长放到 2 小时兜底。
+    let mut cmd = Command::new("curl.exe");
+    cmd.arg("-sS")
+        .arg("-L")
+        .arg("--fail")
+        .arg("--speed-limit")
+        .arg("51200")
+        .arg("--speed-time")
+        .arg("60")
+        .arg("--max-time")
+        .arg("7200");
+    if resume {
+        cmd.arg("-C").arg("-");
+    }
+    cmd.arg("-o")
+        .arg(dest)
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .no_window()
+        .no_window();
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 curl 失败：{}", e))?;
 
@@ -428,7 +555,12 @@ fn download_one(
                     if let Some(mut e) = child.stderr.take() {
                         let _ = e.read_to_string(&mut buf);
                     }
-                    let _ = std::fs::remove_file(dest);
+                    // curl 退出码 33 = 服务端不支持 Range，残片没法用，删掉重来；
+                    // 其它情况（断流、超时）保留残片，下一轮换源接着下。
+                    let code = st.code().unwrap_or(0);
+                    if code == 33 || !resume {
+                        let _ = std::fs::remove_file(dest);
+                    }
                     let msg = buf.trim();
                     return Err(if msg.is_empty() {
                         "下载失败".into()
@@ -509,6 +641,105 @@ pub fn download_blocking(
     ))
 }
 
+/// 从主地址推导出模型包的全部分卷地址。
+///
+/// 模型包 3.14 GB，GitHub Release 单文件上限 2 GB，所以用 Inno 的
+/// `DiskSpanning` 切成 1.5 GB 一卷：`ASMR-ModelPack_v1.5.exe` 加
+/// `ASMR-ModelPack_v1.5-1.bin` … `-3.bin`。
+/// 分卷地址就是主地址把结尾的 `.exe` 换成 `-N.bin`，N 从 1 开始。
+///
+/// 返回 `(主文件名去掉扩展名, [卷地址...])`；调用方按顺序下完再拼接。
+fn model_parts(url: &str) -> (String, Vec<String>) {
+    let base = url.trim_end_matches(".exe");
+    let stem = base
+        .rsplit('/')
+        .next()
+        .unwrap_or("ASMR-ModelPack")
+        .to_string();
+    // 分卷数在清单里不给 —— 靠「一直试到 404」太浪费，
+    // 这里按体积估：3.14 GB / 1.5 GB = 3 卷。多试一次 -4.bin 做兜底。
+    let mut parts = Vec::new();
+    for i in 1..=6 {
+        parts.push(format!("{base}-{i}.bin"));
+    }
+    (stem, parts)
+}
+
+/// 下载分卷模型包并拼接成一个完整的安装程序。
+///
+/// `url` 是主分卷（`…_v1.5.exe`）的地址，各镜像前缀会被逐个尝试；
+/// 因为每个分卷在各镜像上的字节完全相同，换源也能接着已下的偏移续传。
+///
+/// 拼接产物写到 `dest`（`…_v1.5.exe`），中间的分卷留在同目录 `dest.parts\`。
+pub fn download_split(
+    url: &str,
+    dest: &Path,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let dir = dest.parent().ok_or("模型包路径异常")?;
+    let _ = std::fs::create_dir_all(dir);
+    let parts_dir = dir.join("model_parts");
+    let _ = std::fs::create_dir_all(&parts_dir);
+
+    // ① 主分卷（.exe）
+    download_blocking(
+        url,
+        &parts_dir.join("00.exe"),
+        |c, t| on_progress(c, t),
+        cancel,
+    )?;
+
+    // ② 各 .bin 分卷。下不到就说明没有更多卷了，正常收尾。
+    let (_stem, part_urls) = model_parts(url);
+    let mut got: Vec<std::path::PathBuf> = vec![parts_dir.join("00.exe")];
+    for (i, purl) in part_urls.iter().enumerate() {
+        if cancel() {
+            return Err("已取消".into());
+        }
+        let p = parts_dir.join(format!("{:02}.bin", i + 1));
+        // 探测这一卷在不在：用 HEAD 拿长度，拿不到就当作没有更多卷。
+        let cands = candidate_urls(purl);
+        let mut ok = false;
+        for u in cands.iter() {
+            match http_head_length(u) {
+                Ok(n) if n > 1024 => {
+                    download_blocking(u, &p, |c, t| on_progress(c, t), cancel)?;
+                    ok = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        if !ok {
+            break; // 这一卷不存在，说明分卷到头了
+        }
+        got.push(p);
+    }
+
+    // ③ 按顺序拼成一个文件
+    {
+        use std::io::{Read, Write};
+        let mut out = std::fs::File::create(dest)
+            .map_err(|e| format!("创建模型包文件失败：{e}"))?;
+        for p in got.iter() {
+            let mut f = std::fs::File::open(p)
+                .map_err(|e| format!("打开分卷 {} 失败：{e}", p.display()))?;
+            std::io::copy(&mut f, &mut out)
+                .map_err(|e| format!("拼接分卷失败：{e}"))?;
+        }
+        let _ = out.flush();
+    }
+
+    let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    if size < 1024 * 1024 {
+        return Err(format!("拼接后的模型包只有 {size} 字节，明显不对"));
+    }
+    on_progress(size, Some(size));
+    let _ = std::fs::remove_dir_all(&parts_dir);
+    Ok(())
+}
+
 /// 只取 Content-Length，拿不到就算了（进度条退化成「已下载 xx MB」）
 fn http_head_length(url: &str) -> Result<u64, String> {
     let out = Command::new("curl.exe")
@@ -584,6 +815,59 @@ pub fn needs_runtime_patch(work_dir: &str) -> bool {
     !FILES.iter().all(|f| dir.join(f).is_file())
 }
 
+/// 本地有没有 v1.5 的新翻译模型（Gemma-4-E2B 微调版）。
+///
+/// 用途：决定「立即更新」要不要连模型包一起下。
+/// 全新安装环境包的用户本地已经有它，不该再下一次 3.4 GB。
+pub fn has_new_model(work_dir: &str) -> bool {
+    Path::new(work_dir)
+        .join("model")
+        .join("gemma-4-E2B-asmr-Q4_K_M.gguf")
+        .is_file()
+}
+
+/// 生成「装主程序 → 装模型包 → 打开程序」的批处理，并把它独立启动。
+///
+/// ★ 为什么要绕一层 .bat：
+///   主程序安装包带 `/CLOSEAPPLICATIONS`，会先把我们这个进程杀掉；
+///   杀掉之后 Rust 里后面的代码一行都不会执行 —— 模型包就永远装不上。
+///   把三步写进一个独立批处理交给 cmd 接管，我们的进程怎么退都不影响它。
+///
+/// 顺序不能反：先装主程序（此时旧 Hy-MT2 还在，回退链仍能跑），
+/// 再装模型包（它才删旧模型、删旧 LoRA）。
+pub fn run_update_chain(
+    main_setup: &Path,
+    model_setup: Option<&Path>,
+    app_exe: &Path,
+) -> Result<(), String> {
+    let dir = main_setup.parent().ok_or("安装包路径异常")?;
+    let bat = dir.join("apply_update.bat");
+    let q = |p: &Path| format!("\"{}\"", p.display());
+    let mut s = String::from("@echo off\r\n");
+    s.push_str("timeout /t 2 /nobreak >nul\r\n");
+    s.push_str(&format!(
+        "start /wait \"\" {} /SILENT /CLOSEAPPLICATIONS\r\n",
+        q(main_setup)
+    ));
+    if let Some(m) = model_setup {
+        s.push_str(&format!(
+            "start /wait \"\" {} /SILENT /CLOSEAPPLICATIONS\r\n",
+            q(m)
+        ));
+    }
+    s.push_str(&format!("start \"\" {}\r\n", q(app_exe)));
+    s.push_str("del \"%~f0\"\r\n");
+    std::fs::write(&bat, s).map_err(|e| format!("写更新脚本失败：{e}"))?;
+    Command::new("cmd")
+        .args(["/c", "start", "", "/b"])
+        .arg(&bat)
+        .stdin(Stdio::null())
+        .no_window()
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动更新脚本失败：{e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +879,37 @@ mod tests {
         assert_eq!(version_cmp("1.27", "1.27.0"), std::cmp::Ordering::Equal);
         assert_eq!(version_cmp("v1.27.4", "1.27.4"), std::cmp::Ordering::Equal);
         assert_eq!(version_cmp("1.26", "1.27"), std::cmp::Ordering::Less);
+    }
+
+    /// ★ 1.40.x 是「1.4」那一代：必须让 1.5 被判成更新，否则老用户永远升不上来。
+    #[test]
+    fn legacy_140_family_compares_as_14() {
+        assert_eq!(version_cmp("1.5", "1.40.8"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("1.40.8", "1.5"), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp("1.5", "1.5"), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp("1.40.8", "1.40.7"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("1.6", "1.5"), std::cmp::Ordering::Greater);
+        // 发布期临时号：version.json 写 1.41 是为了让老客户端认得出更新，
+        // 新版必须把它读回「1.4 族」，否则 1.5 用户会一直被告知有 v1.41。
+        assert_eq!(version_cmp("1.41", "1.5"), std::cmp::Ordering::Less);
+        // 1.41 归一成 [1,4]，比 1.40.8 的 [1,4,8] 少一段（补 0 后 0 < 8），
+        // 所以装了 1.41 的用户不会被反向提示「有 1.40.8 的更新」。
+        assert_eq!(version_cmp("1.41", "1.40.8"), std::cmp::Ordering::Less);
+        // "1.5x" 归一成 "1.5.x"
+        assert_eq!(version_cmp("1.51", "1.5.1"), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp("1.51", "1.5"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("1.52", "1.5.1"), std::cmp::Ordering::Greater);
+        assert_eq!(version_cmp("1.42", "1.5"), std::cmp::Ordering::Less);
+    }
+
+    /// 服务器版本比本地旧时不能弹更新窗（本机 1.5 + 服务器 1.40.8 曾弹过降级提示）。
+    #[test]
+    fn no_downgrade_prompt() {
+        let a = parse_manifest(r#"{ "version": "1.40.8", "url": "https://e.com/a.exe" }"#).unwrap();
+        assert!(!a.is_newer_than("1.5"), "服务器更旧时不该提示");
+        let b = parse_manifest(r#"{ "version": "1.5", "url": "https://e.com/a.exe" }"#).unwrap();
+        assert!(b.is_newer_than("1.40.8"), "1.5 必须被老版本认成更新");
+        assert!(!b.is_newer_than("1.5"), "同版本不该提示");
     }
 
     #[test]
@@ -618,6 +933,18 @@ mod tests {
         assert!(!info.is_newer_than("1.28"));
         // 老清单没有 runtime_patch 段，不该报错，也不该有补丁
         assert!(info.runtime_patch.is_none());
+    }
+
+    /// 模型包分卷地址要从主地址推出来：`x.exe` → `x-1.bin`、`x-2.bin`…
+    #[test]
+    fn model_parts_derive_bins() {
+        let (stem, parts) = model_parts(
+            "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.5/ASMR-ModelPack_v1.5.exe",
+        );
+        assert_eq!(stem, "ASMR-ModelPack_v1.5");
+        assert_eq!(parts.len(), 6);
+        assert!(parts[0].ends_with("ASMR-ModelPack_v1.5-1.bin"));
+        assert!(parts[0].starts_with("https://gh-proxy.com/https://github.com/"));
     }
 
     /// 带 runtime_patch 的新清单要能解析出补丁信息。

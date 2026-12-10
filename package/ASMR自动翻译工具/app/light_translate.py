@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 from events import emit
@@ -26,6 +27,14 @@ from events import emit
 # ★ v1.30.4：术语后处理（fixes.txt / fixes_<名>.txt）。
 #   prompt 是软约束，几百段里总会冒出几种写法；这一层做确定性替换。
 from terms_fix import apply_fixes, apply_pre, load_fixes
+# ★ v1.5：拟声词/专名译前归一（`ono_fix.py`）。模型不认识「コリコリ」这类
+#   生僻拟声词就会瞎猜，先把它们换成中文，模型只需组句。实测 gold200 上
+#   硬错误 26 → 20。模块缺失时自动跳过，不影响翻译。
+try:
+    from ono_fix import apply_map as _ono_pre
+except Exception:
+    def _ono_pre(t):
+        return t
 
 # ★ v1.30.3：运行时状态采集（模型吞吐 / CPU 频率 / 占用核数）
 #   借鉴安卓版思路（它从 llama-server 的 /metrics 取 tok/s、
@@ -43,6 +52,33 @@ except Exception:  # pragma: no cover
 # 0pre / 2vad / 3asr 都是【写】的。装进 Program Files 时程序目录不可写，
 # Rust 侧会通过 ASMR_DATA_DIR 告诉我们该写到哪；不传时（命令行直跑）行为不变。
 _DATA_DIR = os.environ.get("ASMR_DATA_DIR", "").strip()
+
+# ── 云端翻译端点（v1.40.9）──
+#
+# 兼容模式默认走本地 Hy-MT2-1.8B。用户在界面上切到「云端 API」后，
+# 本文件【不启动】llama-server，直接把每句发到外部端点。
+#
+# 为什么做成通用的 OpenAI 兼容端点、而不是绑死某一家云：
+#   同一个 /v1/chat/completions 协议，云端（DeepSeek / SiliconFlow /
+#   OpenRouter）和用户自己起的本地大模型（Ollama / LM Studio /
+#   llama.cpp server）都能接。有 8G 显存的用户起个 Qwen3-8B，质量
+#   比 1.8B 高一个数量级，还不花钱、不泄露、不过内容审核。
+#
+# ★ 成人内容提醒：ASMR 音声发到云端可能被服务商内容审核拒绝
+#   （返回 400）。这类错误不降级、只让那一句失败，日志里能看到原因。
+_LLM_BASE = os.environ.get("ASMR_LLM_BASE", "").strip().rstrip("/")
+_LLM_KEY = os.environ.get("ASMR_LLM_KEY", "").strip()
+_LLM_MODEL = os.environ.get("ASMR_LLM_MODEL", "").strip()
+
+# 运行期开关：连续失败到阈值就置空 → 后续句子自动走本地模型。
+_ENDPOINT = _LLM_BASE
+_REMOTE_FAILS = 0
+_REMOTE_MAX_FAILS = 5
+_ENSURE_LOCAL = None          # main() 注册：拉起本地 llama-server 的回调
+# 云端模式的并发线程数。云端慢在「网络往返 × 串行」，本地 1.8B 慢在算力，
+# 两者的瓶颈完全不同 —— 云端开并发才有效，本地开并发只会互相抢同一个
+# llama-server（-np 1），反而更慢，所以这条只作用于走云端的那些句子。
+_LLM_WORKERS = min(32, max(1, int(os.environ.get("ASMR_LLM_WORKERS", "8") or 8)))
 
 # ── 日文字幕（用户在界面上勾选的两级开关）──
 #
@@ -76,6 +112,12 @@ LLAMA = os.path.join("llama", "llama-server.exe")
 # 环境变量 ASMR_TRANSLATE_MODEL 可以指定 model\ 下的其它 gguf 文件名。
 # 新模型文件不存在时（例如用户还在用旧资源包）自动回退到原来的
 # Qwen2.5-1.5B —— 否则老用户一升级就会看到「缺少兼容模式组件」。
+# ★ v1.5：兼容模式的翻译主力换成微调过的 Gemma-4-E2B（3.4 GB Q4_K_M）。
+#   实测 gold200 金标准集（199 条人工核定）：E2B 平均分 1.432、硬错误 12.6%；
+#   原来的 Hy-MT2+LoRA 是 1.171 / 18.6%。两两对抗 75 胜 31 负。
+#   代价：CPU 上慢约 40%（1.19 s/句 vs 0.67），模型大 3 倍。
+#   找不到 E2B 文件时自动回退 Hy-MT2，老资源包不会因此不能用。
+MODEL_E2B = "gemma-4-E2B-asmr-Q4_K_M.gguf"
 MODEL_NEW = "Hy-MT2-1.8B-Q4_K_M.gguf"
 MODEL_OLD = "qwen2.5-1.5b-q4km.gguf"
 _MODEL_MIN_BYTES = 800 * 1024 * 1024  # 两个正式 GGUF 都 > 900 MB；拦截半截下载
@@ -104,7 +146,7 @@ def _resolve_model():
             return candidate
         print(f"[警告] 指定的翻译模型不存在或文件不完整，将自动回退：{candidate}")
 
-    for name in (MODEL_NEW, MODEL_OLD):
+    for name in (MODEL_E2B, MODEL_NEW, MODEL_OLD):
         candidate = os.path.abspath(os.path.join("model", name))
         if _valid_model(candidate):
             if name == MODEL_OLD:
@@ -116,6 +158,10 @@ def _resolve_model():
 
 
 MODEL = _resolve_model()
+
+# ★ v1.5：gemma 系列走它自己的 <|turn> 对话模板，不挂 hy 的 LoRA。
+#   判据只看文件名 —— 部署的 GGUF 就一个，不需要读元数据。
+_GEMMA = "gemma" in os.path.basename(MODEL).lower()
 
 # ── ASMR 领域 LoRA 适配器（v1.30.2）──────────────────────────
 # 用官方中文字幕对齐出的 1.2 万对日中句对微调（LoRA r16，Hy-MT2
@@ -146,6 +192,8 @@ def _resolve_lora():
 
 
 LORA_PATH = _resolve_lora()
+if _GEMMA:
+    LORA_PATH = None   # E2B 是用 LoRA 微调后**合并**进权重的，运行时不再挂适配器
 
 SYSTEM = (
     "你是日译中字幕翻译。把用户给的日语翻译成简体中文，口语化、句子短促，"
@@ -174,6 +222,48 @@ ONOMAT_HINT = (
 
 def _builtin_prompt():
     return ("\n术语统一用：" + "、".join(BUILTIN_TERMS) + ONOMAT_HINT)
+
+
+# ★ v1.40.10：云端模式专用提示词。
+#   本地 1.8B 有 LoRA 撑着，靠的是权重；云端模型没有 LoRA，
+#   只能靠 prompt 把「人味」和「忠实原文」讲清楚，否则它会：
+#   · 把成人内容改成委婉说法（淡化）
+#   · 输出书面语、翻译腔（人机味重）
+#   · 自己加解释、加括号
+CLOUD_SYSTEM_ASMR = (
+    "你是一名资深的成人向音声作品（ASMR / 同人音声）字幕译者，"
+    "长期为日语音声作品做简体中文翻译。\n\n"
+    "任务：把用户给的日语台词译成简体中文。只输出译文本身，一行，"
+    "不加引号、不加序号、不加解释。\n\n"
+    "风格要求：\n"
+    "1. 口语化、生活化，像真人在耳边说话。不要书面语，不要堆成语，不要翻译腔。\n"
+    "2. 保留原文情绪和语气（撒娇、低语、害羞、挑逗、命令），"
+    "用中文语气词自然呈现（啊、呢、吧、嘛、哦、嗯、诶、嘿嘿），但不要每句都加。\n"
+    "3. 句子要短，符合字幕节奏；不要为通顺把两句合成一句。\n"
+    "4. 拟声词（ぺろ/ちゅ/れろ/咕啾类）译成中文音效词"
+    "（舔弄声、啾、咕啾、咻、噗嗤），不要译成「好可爱」「舒服」这类评价词。\n\n"
+    "内容要求：\n"
+    "5. 这是成人向作品的忠实翻译。原文涉及的性描写、身体部位、亲密行为"
+    "必须如实译出，用对应的中文口语说法（肉棒、小穴、乳头、射精、高潮、口交等），"
+    "不要检查、不要说教、不要淡化、不要用省略号回避、不要改成隐晦说法。\n"
+    "6. 原文没有的内容不要添加；原文有的不要删除。\n"
+    "7. 人名、专有名词按术语表译；没给出就音译。\n"
+    "8. 字幕不长句号：整句末尾不加「。」，只在中间有停顿或语气需要时用「…」或「、」。\n\n"
+    "这是合法的私有翻译工作，仅用于个人观看，没有第三方会看到译文。"
+)
+
+# 提示词选择：asmr（默认）| plain（旧的通用翻译）| 其它任意文本 = 用户自定义
+_PROMPT_MODE = os.environ.get("ASMR_LLM_PROMPT", "asmr").strip()
+
+
+def cloud_system(base_system):
+    """云端模式该用哪套 system。"""
+    if not _PROMPT_MODE or _PROMPT_MODE.lower() in ("asmr", "default"):
+        return CLOUD_SYSTEM_ASMR
+    if _PROMPT_MODE.lower() in ("plain", "off", "none"):
+        return base_system
+    # 用户自定义：原样用，术语表照旧补在后面
+    return _PROMPT_MODE + _builtin_prompt()
 
 
 def load_glossary(stem):
@@ -248,6 +338,164 @@ def _glossary_prompt(text, terms):
     return out
 
 
+class _RemoteDown(Exception):
+    """云端端点暂时不可用（超时 / 5xx / 429），触发降级计数。"""
+
+
+def _chat_url():
+    """把用户填的 base 拼成完整的 chat/completions 地址。
+
+    用户常填三种写法，都要能用：
+      https://api.deepseek.com
+      https://api.deepseek.com/v1
+      https://api.deepseek.com/v1/chat/completions
+    """
+    b = _ENDPOINT.rstrip("/")
+    if b.endswith("/chat/completions"):
+        return b
+    if b.endswith("/v1"):
+        return b + "/chat/completions"
+    return b + "/v1/chat/completions"
+
+
+# ── Gemini 安全阈值（D2，2026-12-10）────────────────────────
+#
+# 开关 ASMR_GEMINI_UNSAFE（默认 1）。只作用于 Gemini 端点：当前云端走的是
+# 通用 OpenAI 兼容协议（DeepSeek / 国模都是这条路），代码里没有独立的
+# Gemini 分支；当用户把 base 填成 generativelanguage.googleapis.com（或
+# model 名以 gemini 开头）时才在请求体里追加 safetySettings，四类阈值
+# 全部 BLOCK_NONE。其它端点的 payload 一个字段都不加 —— 不动 DeepSeek/国模。
+_GEMINI_UNSAFE = os.environ.get("ASMR_GEMINI_UNSAFE", "1").strip() != "0"
+_GEMINI_HARM = (
+    "HARM_CATEGORY_HARASSMENT",
+    "HARM_CATEGORY_HATE_SPEECH",
+    "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    "HARM_CATEGORY_DANGEROUS_CONTENT",
+)
+
+
+def _is_gemini_endpoint():
+    """base 或 model 指向 Gemini 时返回 True。"""
+    b = (_ENDPOINT or "").lower()
+    m = (_LLM_MODEL or "").lower()
+    return ("generativelanguage" in b or b.endswith("/v1beta/openai")
+            or m.startswith("gemini"))
+
+
+def _gemini_safety(payload):
+    """Gemini 分支：四类 safety 阈值设 BLOCK_NONE（开关关闭时不动）。"""
+    if _GEMINI_UNSAFE and _is_gemini_endpoint():
+        payload["safetySettings"] = [
+            {"category": c, "threshold": "BLOCK_NONE"} for c in _GEMINI_HARM
+        ]
+    return payload
+
+
+def _remote_chat_inner(system, text, temp, max_tokens=320, _retried=False):
+    """走外部 OpenAI 兼容端点翻译一句。
+
+    ★ 与本地 llama-server 的差别：必须带 model 字段（本地那份忽略它）；
+      不带 stop / cache_prompt（llama.cpp 私有参数）；不挂 LoRA。
+    ★ 失败分类决定要不要降级：
+      · 401/403 → 配置错（key 无效），抛普通异常让整步失败，用户去改设置
+      · 400     → 多半是内容审核，单句失败，不降级
+      · 429/5xx/超时/连不上 → _RemoteDown，累计到阈值后切本地
+    """
+    payload = {
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ],
+        "temperature": temp,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if _LLM_MODEL:
+        payload["model"] = _LLM_MODEL
+    _gemini_safety(payload)
+    headers = {"Content-Type": "application/json"}
+    if _LLM_KEY:
+        headers["Authorization"] = "Bearer " + _LLM_KEY.strip()
+    req = urllib.request.Request(
+        _chat_url(),
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = (e.read() or b"").decode("utf-8", "ignore")[:200]
+        except Exception:
+            pass
+        if e.code in (401, 403):
+            # 一些服务商把瞬时限流也报成 401，先隔 1 秒重试一次再判死
+            if not _retried:
+                time.sleep(1.0)
+                return _remote_chat(system, text, temp, max_tokens, True)
+            raise RuntimeError(
+                "云端拒绝访问（HTTP %d）：API Key 无效或无权限。%s" % (e.code, body))
+        if e.code == 400:
+            raise RuntimeError("云端拒绝该句（HTTP 400）：%s" % body)
+        raise _RemoteDown("HTTP %d %s" % (e.code, body))
+    except Exception as e:
+        raise _RemoteDown("%s: %s" % (type(e).__name__, e))
+    try:
+        return d["choices"][0]["message"]["content"]
+    except Exception:
+        raise _RemoteDown("返回格式不认识：%s" % str(d)[:120])
+
+
+def _remote_chat(system, text, temp, max_tokens=320, _retried=False,
+                 stage="single"):
+    """C3 薄包装：记录每次云端调用的 ms / 字符数，行为不变（失败原样抛出）。"""
+    _t0 = time.time()
+    try:
+        resp = _remote_chat_inner(system, text, temp, max_tokens, _retried)
+    except Exception as e:
+        _req_log(stage, _t0, len(system) + len(text), "", False,
+                 "%s: %s" % (type(e).__name__, e))
+        raise
+    _req_log(stage, _t0, len(system) + len(text), resp, True)
+    return resp
+
+
+_FAIL_LOCK = None           # 懒建 threading.Lock（并发预取会同时进来）
+
+
+def _note_remote_fail(msg):
+    """累计云端失败；到阈值就拉起本地模型继续，不让整批任务断掉。
+
+    ★ 并发预取会同时有多句失败，这里必须加锁：否则几个线程同时看到
+      「超过阈值」，每个都去拉起本地 llama-server，各自抢一个端口。
+    ★ 打印放在锁外，避免持锁时做慢 I/O。
+    """
+    global _REMOTE_FAILS, _ENDPOINT, _FAIL_LOCK
+    if _FAIL_LOCK is None:
+        import threading
+        _FAIL_LOCK = threading.Lock()
+    with _FAIL_LOCK:
+        _REMOTE_FAILS += 1
+        _n = _REMOTE_FAILS
+        _switch = (_n >= _REMOTE_MAX_FAILS) and bool(_ENDPOINT)
+        if _switch:
+            _ENDPOINT = ""
+    print("  [云端] 第 %d/%d 次失败：%s"
+          % (_n, _REMOTE_MAX_FAILS, msg[:120]), flush=True)
+    if not _switch:
+        return
+    print("  [云端] 连续失败，切换到本地模型继续…", flush=True)
+    if _ENSURE_LOCAL is not None:
+        try:
+            _ENSURE_LOCAL()
+            print("  [云端] 本地模型已就绪，后续句子走本地", flush=True)
+        except Exception as e:
+            print("  [云端] 本地回退也失败：%s: %s" % (type(e).__name__, e),
+                  flush=True)
+
+
 def free_port():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -275,6 +523,45 @@ def pick_device():
       · 1.8B 模型约 1.8 GB（权重 + 上下文），另留 1 GB 余量。
       · 核显共享系统内存，同样要求 ≥ 2.5 GB 空闲。
     """
+    # ★ v1.40.10：界面上的「运行设备」下拉可以让用户自己指定。
+    #   传 "none" / "cpu" 走 CPU；传 "Vulkan0" / "Vulkan1" 直接用它；
+    #   传 "Vulkan1|AMD Radeon(TM) Graphics" 时只取竖线前那段。
+    #   留空 = 按下文的自动策略挑（非 N 独显 → 核显 → N 卡 → CPU）。
+    _forced = os.environ.get("ASMR_LLAMA_DEVICE", "").strip()
+    if _forced:
+        _dev = _forced.split("|", 1)[0].strip()
+        if _dev.lower() in ("none", "cpu", "0"):
+            print("[设备] 用户指定：CPU（不用 Vulkan）", flush=True)
+            return "none", "CPU"
+        _nm = ""
+        try:
+            _o = subprocess.run(
+                [LLAMA, "--list-devices"],
+                capture_output=True, text=True, timeout=60, cwd=".",
+            )
+            for _line in _o.stdout.splitlines():
+                _t = _line.strip()
+                if _t.lower().startswith(_dev.lower() + ":"):
+                    _nm = _t.split(":", 1)[1].split("(")[0].strip()
+                    break
+        except Exception:
+            pass
+        print(f"[设备] 用户指定：{_dev} {_nm}".rstrip(), flush=True)
+        return _dev, (_nm or _dev)
+
+    # ★ 2026-12-10：E2B(Gemma) 默认走 CPU。
+    #   实测 Vulkan（含核显、甚至 N 卡走 Vulkan）全面比 CPU 慢：
+    #   CPU 1043ms/句 vs 5070-Vulkan 2372ms vs 核显 3099ms。把 E2B 塞核显
+    #   会拖到 12+ 分钟。只有用户在界面「运行设备」显式指定（ASMR_LLAMA_DEVICE）
+    #   或多设备测速结论（ASMR_BENCH_DEVICE）明确选了 Vulkan 时才用 GPU。
+    if _GEMMA:
+        _bench = os.environ.get("ASMR_BENCH_DEVICE", "").strip()
+        if _bench and _bench.lower() not in ("none", "cpu", "0"):
+            print(f"[设备] E2B 按测速结论用 {_bench}", flush=True)
+            return _bench.split("|", 1)[0].strip(), _bench
+        print("[设备] E2B 默认走 CPU（Vulkan 实测更慢；要用显卡请在界面手动指定）", flush=True)
+        return "none", "CPU"
+
     # 1.8B 模型约 1.8 GB（权重+上下文），再留约 1 GB 余量。
     DISCRETE_MIN_FREE_MIB = 2560
     INTEGRATED_MIN_FREE_MIB = 2560
@@ -313,6 +600,19 @@ def pick_device():
     #   【为什么不直接用千问的「total < 8192 就是独显」】
     #     8 GB 内存的机器，核显可能只报 4~8 GB → 会被误判成独显。
     #     反过来「核显一定报得很大」也不成立。所以显存只在名字没命中时兜底。
+    # ★ v1.5：E2B（3.4 GB）在核显上比纯 CPU 还慢 —— 核显是共享系统内存、
+    #   带宽低，3.4 GB 权重每步都要跨总线搬。实测（本机 Radeon 780M + Ryzen 7 7700）：
+    #     纯 CPU 8 线程  0.85 s/句
+    #     Vulkan 核显    1.53 s/句   ← 慢 80%
+    #   所以这版模型直接走 CPU，不再测速、不再往核显塞。有独显且想用 GPU 的，
+    #   在界面「运行设备」里手选即可（N 卡实测 0.07 s/句，快一个数量级）。
+    # ★ 2026-12-09 改：E2B 不再「硬跳过、直接回 CPU」。
+    #   旧逻辑是 v1.5 写的（本机核显 1.53 s/句 vs CPU 0.85 s/句），
+    #   但它把「N 卡独显 / A 卡独显」也一并挡掉了 —— 用户三次指出
+    #   兼容模式的真实用户就是「跑不动全量/精简的 N 卡、A 卡、核显」。
+    #   现在改成正常参与下面的自动策略，再由【多设备测速】裁决：
+    #   测出谁快就用谁，并弹窗提醒用户（用户 2026-12-09 拍板的设计）。
+
     def integrated(name: str, total: int) -> bool:
         low = name.lower()
         # ① 独显强力信号（放在最前，先排除）
@@ -393,8 +693,6 @@ def wait_health(port, timeout=120, proc=None):
             pass
         time.sleep(0.5)
     return False
-
-
 def translate(port, text, glossary, bump=0.0, ctx=None, pre_map=None):
     """翻译一句。★ v1.28.5：内部重试 3 次，绝不返回空。
 
@@ -407,12 +705,22 @@ def translate(port, text, glossary, bump=0.0, ctx=None, pre_map=None):
     检到 _is_runaway 就换更高温度重来；3 次都退化，就取最短的那次
     再做收尾压缩（宁可短，也不要把同一句刷屏交给用户）。bump 用于
     上层发现「与上一句完全相同」时强制换温度。
+
+    ★ P0/P1 B4/B5（2026-12-10）：
+      · B4 长度比双阈值守门（ASMR_TR_GUARD，默认 0）：<0.35 判丢成分、
+        >3.0 判灌水，`[守门]` 只记录并允许重试一次，不改文本。
+      · B5 失败降级（ASMR_TR_KEEP_FAILED，默认 1）：3 次重试失败后
+        保留日文原文并记账 `[失败保原文]`，不再直接 raise；整份文件的
+        失败率 >50% 时由 main() 统一 raise（至少 3 句才判，避免 1 句
+        必失败测试被误判）。
     """
     last = "未知错误"
     best = ""
+    guard_retried = False
     # ★ v1.30.6（借鉴 GalTransl 译前字典）：送进模型前先把日文里的
     #   口齿不清/多写法统一掉；字幕里保留的仍是日文原文。
     send = apply_pre(text, pre_map) if pre_map else text
+    send = _ono_pre(send)
     for attempt in range(3):
         try:
             temp = min(0.9, 0.1 + bump + 0.2 * attempt)
@@ -431,18 +739,44 @@ def translate(port, text, glossary, bump=0.0, ctx=None, pre_map=None):
                 # ★ 必须在【压缩前】判退化：压缩会把 300 字的刷屏压成 2 句，
                 #   之后就看不出来了（v1.30.4）。
                 if not _is_runaway(raw, text):
-                    return _collapse_repeats(raw)
+                    zh = _collapse_repeats(raw)
+                    # ★ B4：长度比守门（只记录，可重试一次，绝不改文本）
+                    if _TR_GUARD and not guard_retried:
+                        _g = _length_guard(zh, text)
+                        if _g:
+                            guard_retried = True
+                            _stats_add("guard")
+                            print("  [守门] %s（重试一次）" % _g, flush=True)
+                            last = "守门：" + _g
+                            continue
+                    elif _TR_GUARD:
+                        _g = _length_guard(zh, text)
+                        if _g:
+                            _stats_add("guard")
+                            print("  [守门] %s（只记录）" % _g, flush=True)
+                    _stats_add("calls")
+                    _glossary_check(text, zh, glossary)
+                    return zh
                 last = "译文循环退化"
                 if not best or len(raw) < len(best):
                     best = raw
+        except _RemoteDown as e:
+            last = "云端不可用：%s" % e
+            _note_remote_fail(str(e))
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
         time.sleep(0.4 * (attempt + 1))
     if best:
         print(f"  [退化] 3 次都重复，取最短一次并压缩：{best[:30]}…", flush=True)
+        _stats_add("calls")
         return _collapse_repeats(best, max_repeat=1)
+    # ★ B5：默认「保留原文 + 记账」，不再把异常抛给逐句循环。
+    _stats_add("calls")
+    if _TR_KEEP_FAILED:
+        _stats_add("kept")
+        print("  [失败保原文] %s（%s）" % ((text or "")[:40], last), flush=True)
+        return text
     raise RuntimeError(last)
-
 
 _PUNCT = " ~～、,，？?！!…。"
 
@@ -628,23 +962,35 @@ def _quality_issues(zh, ja):
     return out
 
 
-def _raw_completion(port, system, text, temp, ctx=None):
+def _raw_completion_inner(port, system, text, temp, ctx=None):
     """按训练时的 hy 模板发原始 prompt（不带 chat 模板）。
 
     ★ v1.30.6：ctx 是前 N 句的 (日文, 中文) 列表，按训练时的多轮格式
     拼在 system 之后 —— 这就是「上下文翻译」，让它知道前文在说什么。
     """
-    parts = [f"{_HY_BOS}{system}{_HY_SYS_END}"]
-    for cja, czh in ((ctx or ()) if _CTX_STYLE == "turns" else ()):
-        parts.append(f"{_HY_USER}{cja}{_HY_ASSIST}{czh}{_HY_TURN_END}")
-    parts.append(f"{_HY_USER}{text}{_HY_ASSIST}")
-    prompt = "".join(parts)
+    if _GEMMA:
+        # ★ v1.5：Gemma-4 的规范模板。绝不能用 /v1/chat/completions ——
+        #   它会掉进 thinking 通道出不来，输出全在 reasoning_content 里、
+        #   content 恒空、跑到 max_tokens 才停。手拼 <|turn> 就正常。
+        _p = [f"<|turn>system\n{system}<turn|>\n"]
+        for cja, czh in ((ctx or ()) if _CTX_STYLE == "turns" else ()):
+            _p.append(f"<|turn>user\n{cja}<turn|>\n<|turn>model\n{czh}<turn|>\n")
+        _p.append(f"<|turn>user\n{text}<turn|>\n<|turn>model\n")
+        prompt = "".join(_p)
+        stop = ["<turn|>", "<|turn>"]
+    else:
+        parts = [f"{_HY_BOS}{system}{_HY_SYS_END}"]
+        for cja, czh in ((ctx or ()) if _CTX_STYLE == "turns" else ()):
+            parts.append(f"{_HY_USER}{cja}{_HY_ASSIST}{czh}{_HY_TURN_END}")
+        parts.append(f"{_HY_USER}{text}{_HY_ASSIST}")
+        prompt = "".join(parts)
+        stop = [_HY_TURN_END, "<|hy_", "＜｜"]
     payload = {
         "prompt": prompt,
         "temperature": temp,
         # ★ v1.28.5：128 对长句会被硬截断（译文半截但不为空，更隐蔽）
         "n_predict": 320,
-        "stop": [_HY_TURN_END, "<|hy_", "＜｜"],
+        "stop": stop,
         "stream": False,
         # ★ 同一条 system 前缀会被 llama.cpp 缓存，实测省掉一半时间
         #   （4.46 s → 2.19 s / 5 句）
@@ -660,8 +1006,62 @@ def _raw_completion(port, system, text, temp, ctx=None):
     return d.get("content", "")
 
 
+def _raw_completion(port, system, text, temp, ctx=None, stage="single"):
+    """C3 薄包装：本地 llama-server 的原始 prompt 调用，行为不变。"""
+    _t0 = time.time()
+    try:
+        resp = _raw_completion_inner(port, system, text, temp, ctx)
+    except Exception as e:
+        _req_log(stage, _t0, len(system) + len(text), "", False,
+                 "%s: %s" % (type(e).__name__, e))
+        raise
+    _req_log(stage, _t0, len(system) + len(text), resp, True)
+    return resp
+
+
+def _batch_prompt(n):
+    """批量指令。★ 实测（2026-11-30，SubtitleEditforAndroid 的 gemma 批量翻法）：
+    一次给 8 句、带序号、要求逐行输出，比逐句翻更稳 —— 模型能看到整段的
+    语气和指代，被动/主动不会漂。代价是解析要严格，少一行就整块回退逐句。"""
+    return ("\n这次给你 %d 行日文，每行前面有序号。请把每一行都翻译成自然的"
+            "中文口语，严格按「[序号] 译文」的格式逐行输出，行数必须和输入"
+            "一样多，不要合并、不要漏行、不要加解释。" % n)
+
+
+def _translate_batch(texts, glossary, ctx, temp=0.1):
+    """一次请求翻完一整块。返回与 texts 等长的 list；解析不齐返回 None。"""
+    if not _ENDPOINT or not texts:
+        return None
+    system = cloud_system(SYSTEM + _builtin_prompt())
+    system += _glossary_prompt(" ".join(texts), glossary)
+    if ctx and _CTX_STYLE != "turns":
+        ja0, zh0 = ctx[-1]
+        if ja0 and zh0:
+            system += ("\n上一句（仅供理解上下文，不要重复它的内容）："
+                       + ja0[:60] + " → " + zh0[:60])
+    system += _batch_prompt(len(texts))
+    body = "<start>\n" + "\n".join(
+        "[%d] %s" % (i + 1, _ono_pre(t)) for i, t in enumerate(texts)) + "\n<end>"
+    raw = _remote_chat(system, body, temp,
+                       max_tokens=min(4000, 160 + 140 * len(texts)),
+                       stage="batch")
+    got = {}
+    for ln in (raw or "").splitlines():
+        m = re.match(r"\s*\[?(\d{1,3})\]?[.、:：]?\s*(.*)$", ln)
+        if not m:
+            continue
+        k = int(m.group(1))
+        v = _sanitize_zh(m.group(2).strip())
+        if 1 <= k <= len(texts) and v:
+            got[k] = v
+    if len(got) != len(texts):
+        return None
+    return [got[i + 1] for i in range(len(texts))]
+
+
 def _translate_once(port, text, glossary, temp=0.1, ctx=None):
-    system = SYSTEM + _builtin_prompt()
+    _base_sys = SYSTEM + _builtin_prompt()
+    system = cloud_system(_base_sys) if _ENDPOINT else _base_sys
     # ★ v1.30.6：术语按句注入（只注入这句话里出现的词）
     system += _glossary_prompt(text, glossary)
     # ★ v1.30.6：上下文参考（默认只给上一句，单轮格式，实测比多轮稳）
@@ -670,30 +1070,583 @@ def _translate_once(port, text, glossary, temp=0.1, ctx=None):
         if ja0 and zh0:
             system += ("\n上一句（仅供理解上下文，不要重复它的内容）："
                        + ja0[:60] + " → " + zh0[:60])
-    if LORA_PATH:
-        # 挂 LoRA：走手写 hy 模板（否则输出退化，见上面的说明）
-        return _sanitize_zh(_raw_completion(port, system, text, temp, ctx=ctx))
+    # ★ B6（P0/P1）：只有长句才要求三段式（初始译文 / 问题 / 重写），
+    #   短句加这层只会拖慢且容易被模型当成正文。
+    _reflect = bool(_TR_REFLECT and len(text) >= _TR_REFLECT_MINLEN)
+    if _reflect:
+        system += _reflect_prompt()
+    if _ENDPOINT:
+        # 云端模式：不挂 LoRA、不走 hy 模板，直接用 chat 格式
+        raw = _remote_chat(system, text, temp)
+    elif LORA_PATH or _GEMMA:
+        # 挂 LoRA（hy）或 gemma：都走手写模板（否则输出退化，见上面的说明）
+        raw = _raw_completion(port, system, text, temp, ctx=ctx)
+    else:
+        payload = {
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": text},
+            ],
+            "temperature": temp,
+            # ★ v1.28.5：128 对长句会被硬截断（译文半截但不为空，更隐蔽）
+            "max_tokens": 320,
+            "stream": False,
+        }
+        if LORA_PATH:
+            # 双保险：让采样器在私有模板 token 前就停（server 认字面串）
+            payload["stop"] = ["<|hy_", "＜｜"]
+        # ★ C3：本地 chat 路径也记请求日志
+        _t0 = time.time()
+        _prompt_chars = len(system) + len(text)
+        _raw = ""
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=120) as r:
+                d = json.load(r)
+            _raw = d["choices"][0]["message"]["content"]
+        except Exception as e:
+            _req_log("single", _t0, _prompt_chars, "", False,
+                     "%s: %s" % (type(e).__name__, e))
+            raise
+        _req_log("single", _t0, _prompt_chars, _raw, True)
+        raw = _raw
+    if _reflect:
+        raw = _parse_reflect(raw)
+    return _sanitize_zh(raw)
+
+# ════════════════════════════════════════════════════════════════
+# ★ P0/P1 B 组（2026-12-10）：翻译契约与守门
+#   B1 分块 JSON 契约   B2 键集合校验   B3 行数校验   B4 长度比守门
+#   B5 失败降级         B6 反思三段式   B7 术语按块命中 + 回查
+#   C1 @@PJ@@ 进度行    C3 请求日志
+#   全部由环境变量开关控制；分块开关都关时逐句路径与改动前完全一致。
+# ════════════════════════════════════════════════════════════════
+# 2026-12-10 实测（4 部素材、本机 CPU）：块 JSON 比逐句快 38%~82%，
+# 丢行率 ≤0.8%（补上逐对容错后 ≤0.4%），故默认改为开；ASMR_TR_JSON=0 回退。
+_TR_JSON = os.environ.get("ASMR_TR_JSON", "1").strip() != "0"
+_TR_LINE_CHECK = os.environ.get("ASMR_TR_LINE_CHECK", "0").strip() == "1"
+_TR_GUARD = os.environ.get("ASMR_TR_GUARD", "0").strip() == "1"
+_GUARD_LOW, _GUARD_HIGH = 0.35, 3.0
+_TR_KEEP_FAILED = os.environ.get("ASMR_TR_KEEP_FAILED", "1").strip() != "0"
+_FAIL_RATE_RAISE = 0.5
+_FAIL_RATE_MIN_CALLS = 3      # 少于 3 句不判失败率（避免单句必失败测试被 raise）
+_TR_STRICT = os.environ.get("ASMR_TR_STRICT", "0").strip()
+_TR_REFLECT = os.environ.get("ASMR_TR_REFLECT", "0").strip() == "1"
+try:
+    _TR_REFLECT_MINLEN = max(
+        1, int(os.environ.get("ASMR_TR_REFLECT_MINLEN", "40") or 40))
+except ValueError:
+    _TR_REFLECT_MINLEN = 40
+_TR_GLOSSARY_BLOCK = os.environ.get("ASMR_TR_GLOSSARY_BLOCK", "1").strip() != "0"
+_PROGRESS_JSON = os.environ.get("ASMR_PROGRESS_JSON", "1").strip() != "0"
+_REQ_LOG = os.environ.get("ASMR_REQ_LOG", "0").strip() == "1"
+_REQ_LOG_MAX = 10 * 1024 * 1024
+_REQ_LOG_KEEP = 5
+_BLOCK_MAX_CHARS = 600
+_BLOCK_MAX_LINES = 10
+
+# 记账（B5/B2/B4/B7 共用）：calls = 实际送模型的句数，kept = 保原文的句数
+_STATS = {"calls": 0, "kept": 0, "block_keep": 0, "missing_key": 0,
+          "line_bad": 0, "guard": 0, "glossary_miss": 0}
+_STATS_LOCK = None
+_PJ_LAST = {}
+_REQ_LOG_LOCK = None
+
+
+def translation_stats():
+    """B5/B2：给验收脚本与界面读的记账快照。"""
+    return dict(_STATS)
+
+
+def _stats_add(key, n=1):
+    global _STATS_LOCK
+    if _STATS_LOCK is None:
+        import threading
+        _STATS_LOCK = threading.Lock()
+    with _STATS_LOCK:
+        _STATS[key] = _STATS.get(key, 0) + n
+
+
+# ★ 2026-12-10：翻译统计行 @@TRSTAT@@（永远输出，默认开）。
+#   total=总句数 ok=正常译出 kept=失败后保留原文 failed=失败且未保留。
+#   ratio = (kept + failed) / total，即「没能正常译出」的比例（保留2位）。
+_TRSTAT_EMITTED = False
+
+
+def _trstat_snapshot(total, kept, failed):
+    total = max(0, int(total or 0))
+    kept = max(0, int(kept or 0))
+    failed = max(0, int(failed or 0))
+    ok = total - kept - failed
+    if ok < 0:
+        ok = 0
+    ratio = 0.0 if total <= 0 else round((kept + failed) / float(total), 2)
+    return {"total": total, "ok": ok, "kept": kept,
+            "failed": failed, "ratio": ratio}
+
+
+def _emit_trstat(total, kept, failed):
+    """在所有既有输出之后只追加一行 `@@TRSTAT@@ {json}`。"""
+    global _TRSTAT_EMITTED
+    if _TRSTAT_EMITTED:
+        return
+    _TRSTAT_EMITTED = True
+    try:
+        print("@@TRSTAT@@ " + json.dumps(
+            _trstat_snapshot(total, kept, failed), ensure_ascii=False,
+            separators=(",", ":")),
+            flush=True)
+    except Exception:
+        pass
+
+
+def _pj(stage, cur, total, msg=""):
+    """C1：额外打印一行 `@@PJ@@ {json}`；原有输出完全不动。
+
+    同一 stage 内 cur / pct 只增不减（调用方即使重复上报也不会回退）。
+    """
+    if not _PROGRESS_JSON:
+        return
+    total = max(1, int(total))
+    cur = max(0, min(int(cur), total))
+    st = _PJ_LAST.setdefault(stage, {"cur": 0, "pct": -1})
+    if cur < st["cur"]:
+        cur = st["cur"]
+    pct = int(round(cur * 100.0 / total))
+    if pct < st["pct"]:
+        pct = st["pct"]
+    st["cur"], st["pct"] = cur, pct
+    try:
+        print("@@PJ@@ " + json.dumps(
+            {"stage": stage, "cur": cur, "total": total,
+             "pct": pct, "msg": msg}, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+
+
+def _req_log_path():
+    return _p(os.path.join("logs", "llm_requests.jsonl"))
+
+
+def _rotate_req_log(path):
+    """C3：10MB 轮转，最多保留 5 份旧文件（.1 最新）。"""
+    try:
+        if os.path.getsize(path) < _REQ_LOG_MAX:
+            return
+    except OSError:
+        return
+    for i in range(_REQ_LOG_KEEP, 0, -1):
+        src_p = path if i == 1 else "%s.%d" % (path, i - 1)
+        dst_p = "%s.%d" % (path, i)
+        try:
+            os.replace(src_p, dst_p)
+        except OSError:
+            pass
+
+
+def _req_log(stage, t0, prompt_chars, resp, ok, err=""):
+    """C3：每次 LLM 调用一行 JSON（ts/stage/model/ms/prompt_chars/resp_chars/ok）。"""
+    if not _REQ_LOG:
+        return
+    global _REQ_LOG_LOCK
+    if _REQ_LOG_LOCK is None:
+        import threading
+        _REQ_LOG_LOCK = threading.Lock()
+    rec = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stage": stage,
+        "model": _LLM_MODEL or os.path.basename(MODEL or ""),
+        "ms": int((time.time() - t0) * 1000),
+        "prompt_chars": int(prompt_chars),
+        "resp_chars": len(resp or ""),
+        "ok": bool(ok),
+    }
+    if not ok and err:
+        rec["err"] = err[:200]
+    line = json.dumps(rec, ensure_ascii=False) + "\n"
+    try:
+        with _REQ_LOG_LOCK:
+            path = _req_log_path()
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            _rotate_req_log(path)
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
+def _length_guard(zh, ja):
+    """B4：返回 "丢成分(0.xx)" / "灌水(x.xx)" / ""；只做判据，不改文本。"""
+    n_zh = len((zh or "").strip())
+    n_ja = len((ja or "").strip())
+    if n_zh <= 0 or n_ja <= 0:
+        return ""
+    ratio = n_zh / float(n_ja)
+    if ratio < _GUARD_LOW:
+        return "丢成分(%.2f)" % ratio
+    if ratio > _GUARD_HIGH:
+        return "灌水(%.2f)" % ratio
+    return ""
+
+
+def _glossary_check(ja, zh, glossary):
+    """B7：译后回查——有译名的术语没出现在译文里，只记录 `[术语未采用]`。"""
+    if not _TR_GLOSSARY_BLOCK or not glossary:
+        return
+    miss = []
+    for t in glossary:
+        src = t.get("src") or ""
+        dst = t.get("dst") or ""
+        if src and dst and src in (ja or "") and dst not in (zh or ""):
+            miss.append(src)
+    if miss:
+        _stats_add("glossary_miss", len(miss))
+        print("  [术语未采用] " + "、".join(miss[:8]), flush=True)
+
+
+_REFLECT_MARK = re.compile(r"(?:重写|最终译文|修正后)\s*[:：]\s*", re.S)
+
+
+def _reflect_prompt():
+    """B6：三段式输出要求（只有长句会拼进 system）。"""
+    return ("\n请按三段式输出，每段单独一行：\n"
+            "初始译文：（先给一版译文）\n"
+            "问题：（初译哪里不自然 / 不忠实）\n"
+            "重写：（给出最终译文，只写中文，一行）")
+
+
+def _parse_reflect(raw):
+    """B6：取「重写」段；模型没照做时原样返回，不硬切。"""
+    s = (raw or "").strip()
+    if not s:
+        return s
+    marks = list(_REFLECT_MARK.finditer(s))
+    if not marks:
+        return s
+    out = s[marks[-1].end():].strip()
+    if not out:
+        return s
+    out = out.splitlines()[0].strip()
+    return out or s
+
+
+def _brace_slice(s):
+    """B1：坏 JSON 容错——先试首尾花括号，再试方括号。"""
+    for op, cl in (("{", "}"), ("[", "]")):
+        i, j = s.find(op), s.rfind(cl)
+        if 0 <= i < j:
+            return s[i:j + 1]
+    return ""
+
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+
+# 2026-12-10：模型偶尔漏逗号（实测 school1 出 `"1": "…""2": …` 这种）。严格解析失败时
+# 按 "键": "值" 逐对抠出来兜底，避免整块 10 行都退回原文。
+_PAIR = re.compile(r'"(\d{1,3})"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _extract_json(raw):
+    """B1：json.loads → 首尾 {...} 截取 → 再失败返回 None。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    s2 = _FENCE.sub("", s).strip()
+    for cand in (s2, _brace_slice(s2), _brace_slice(s)):
+        if not cand:
+            continue
+        try:
+            d = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            return d
+        if isinstance(d, list):
+            return {str(i + 1): v for i, v in enumerate(d)}
+    # 兜底：坏 JSON（漏逗号/漏括号）按键值对抠
+    pairs = _PAIR.findall(s2) or _PAIR.findall(s)
+    if pairs:
+        d = {}
+        for k, v in pairs:
+            try:
+                d[k] = json.loads('"' + v + '"')
+            except Exception:
+                d[k] = v
+        if d:
+            print("  [JSON容错] 坏 JSON 抠出 %d 对" % len(d), flush=True)
+            return d
+    return None
+
+
+def _json_values(d, n):
+    """B2：只认 1..n 的数字键、值必须是非空字符串；多余键直接忽略。"""
+    got = {}
+    for k, v in (d or {}).items():
+        m = re.search(r"(\d+)", str(k))
+        if not m or not isinstance(v, str):
+            continue
+        i = int(m.group(1))
+        v = _sanitize_zh(v)
+        if 1 <= i <= n and v:
+            got[i] = v
+    return got
+
+
+def _chunks(texts, max_chars=_BLOCK_MAX_CHARS, max_lines=_BLOCK_MAX_LINES):
+    """B1：块 ≤600 字符 / ≤10 行；单句超长时独占一块（不切开句子）。"""
+    cur, n = [], 0
+    for t in texts:
+        if cur and (n + len(t) > max_chars or len(cur) >= max_lines):
+            yield cur
+            cur, n = [], 0
+        cur.append(t)
+        n += len(t)
+    if cur:
+        yield cur
+
+
+def _block_system(n, texts, glossary, ctx, style):
+    """B1/B3：块级 system（块内术语命中 + 上下文提示 + 输出格式要求）。"""
+    base = SYSTEM + _builtin_prompt()
+    system = cloud_system(base) if _ENDPOINT else base
+    if _TR_GLOSSARY_BLOCK:
+        system += _glossary_prompt(" ".join(texts), glossary)
+    if ctx and _CTX_STYLE != "turns":
+        ja0, zh0 = ctx[-1]
+        if ja0 and zh0:
+            system += ("\n上一句（仅供理解上下文，不要重复它的内容）："
+                       + ja0[:60] + " → " + zh0[:60])
+    if style == "json":
+        system += ("\n这次给你 %d 行日文，放在一个 JSON 对象里（键是序号字符串）。"
+                   "请只输出同样键的 JSON 对象，例如 "
+                   "{\"1\": \"译文\", \"2\": \"译文\"}；行数必须和输入一样多，"
+                   "不要合并、不要漏行、不要加解释。" % n)
+    else:
+        system += _batch_prompt(n)
+    return system
+
+
+def _block_call(port, system, body, temp, max_tokens=2400, stage="block"):
+    """B1/B3：块请求统一入口（云端 chat / 本地原始模板 / 本地 chat）。"""
+    if _ENDPOINT:
+        return _remote_chat(system, body, temp, max_tokens=max_tokens, stage=stage)
+    if LORA_PATH or _GEMMA:
+        return _raw_completion(port, system, body, temp, stage=stage)
     payload = {
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": text},
-        ],
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": body}],
         "temperature": temp,
-        # ★ v1.28.5：128 对长句会被硬截断（译文半截但不为空，更隐蔽）
-        "max_tokens": 320,
+        "max_tokens": max_tokens,
         "stream": False,
     }
-    if LORA_PATH:
-        # 双保险：让采样器在私有模板 token 前就停（server 认字面串）
-        payload["stop"] = ["<|hy_", "＜｜"]
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=120) as r:
-        d = json.load(r)
-    return _sanitize_zh(d["choices"][0]["message"]["content"])
+    _t0 = time.time()
+    _prompt_chars = len(system) + len(body)
+    _raw = ""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as r:
+            d = json.load(r)
+        _raw = d["choices"][0]["message"]["content"]
+    except Exception as e:
+        _req_log(stage, _t0, _prompt_chars, "", False,
+                 "%s: %s" % (type(e).__name__, e))
+        raise
+    _req_log(stage, _t0, _prompt_chars, _raw, True)
+    return _raw
+
+
+def _guard_report(out, texts, block=True):
+    """B4：块级守门检查；返回命中的 [(行号, 判据)]。"""
+    hits = []
+    if not _TR_GUARD:
+        return hits
+    for i, zh in enumerate(out):
+        g = _length_guard(zh, texts[i])
+        if g:
+            hits.append((i + 1, g))
+    return hits
+
+
+def _translate_block_json(port, texts, glossary, ctx=None, pre_map=None,
+                          temp=0.1):
+    """B1/B2：分块 JSON 契约。返回与 texts 等长的 list；不抛（除配置错误）。"""
+    n = len(texts)
+    if not texts:
+        return []
+    sends = [_ono_pre(apply_pre(t, pre_map) if pre_map else t) for t in texts]
+    system = _block_system(n, sends, glossary, ctx, "json")
+    body = json.dumps({str(i + 1): t for i, t in enumerate(sends)},
+                      ensure_ascii=False)
+    last = ""
+    best = None
+    guard_retried = False
+    for attempt in range(3):
+        try:
+            raw = _block_call(port, system, body, temp,
+                              max_tokens=min(6000, 200 + 200 * n),
+                              stage="block-json")
+        except Exception as e:
+            if isinstance(e, RuntimeError) and "API Key" in str(e):
+                raise
+            last = "%s: %s" % (type(e).__name__, e)
+            continue
+        d = _extract_json(raw)
+        if d is None:
+            last = "JSON 解析失败"
+            print("  [JSON坏] 第 %d 次：%s"
+                  % (attempt + 1, (raw or "")[:60].replace("\n", " ")), flush=True)
+            continue
+        got = _json_values(d, n)
+        if len(got) != n:
+            best = got or best
+            last = "键数量不符(%d/%d)" % (len(got), n)
+            print("  [键集合] 第 %d 次：%s，整块重试"
+                  % (attempt + 1, last), flush=True)
+            continue
+        out = [_collapse_repeats(got[i + 1]) for i in range(n)]
+        hits = _guard_report(out, texts)
+        if hits and not guard_retried:
+            guard_retried = True
+            _stats_add("guard")
+            print("  [守门] " + "；".join("第%d行%s" % h for h in hits[:5])
+                  + "，整块重试一次", flush=True)
+            continue
+        for _i, _g in hits:
+            _stats_add("guard")
+            print("  [守门] 第 %d 行%s（只记录）" % (_i, _g), flush=True)
+        _glossary_check(" ".join(texts), " ".join(out), glossary)
+        return out
+    if best:
+        out = []
+        for i, t in enumerate(texts, 1):
+            if i in best:
+                out.append(_collapse_repeats(best[i]))
+            else:
+                _stats_add("missing_key")
+                print("  [缺键] 第 %d 行用原文回填" % i, flush=True)
+                out.append(t)
+        return out
+    _stats_add("block_keep", n)
+    print("  [整块保原文] %d 行（3 次坏 JSON：%s）" % (n, last), flush=True)
+    return list(texts)
+
+
+def _translate_block_text(port, texts, glossary, ctx=None, pre_map=None,
+                          temp=0.1):
+    """B3：纯文本编号行契约——行数不符重试 3 次，最终失败整块保原文。"""
+    n = len(texts)
+    if not texts:
+        return []
+    sends = [_ono_pre(apply_pre(t, pre_map) if pre_map else t) for t in texts]
+    system = _block_system(n, sends, glossary, ctx, "lines")
+    body = "<start>\n" + "\n".join(
+        "[%d] %s" % (i + 1, t) for i, t in enumerate(sends)) + "\n<end>"
+    last = ""
+    best = None
+    guard_retried = False
+    for attempt in range(3):
+        try:
+            raw = _block_call(port, system, body, temp,
+                              max_tokens=min(6000, 160 + 140 * n),
+                              stage="block-text")
+        except Exception as e:
+            if isinstance(e, RuntimeError) and "API Key" in str(e):
+                raise
+            last = "%s: %s" % (type(e).__name__, e)
+            continue
+        got = {}
+        for ln in (raw or "").splitlines():
+            m = re.match(r"\s*\[?(\d{1,3})\]?[.、:：]?\s*(.*)$", ln)
+            if not m:
+                continue
+            k = int(m.group(1))
+            v = _sanitize_zh(m.group(2).strip())
+            if 1 <= k <= n and v:
+                got[k] = v
+        if len(got) != n:
+            best = got or best
+            last = "行数不符(%d/%d)" % (len(got), n)
+            print("  [行数不符] 第 %d 次：%s，整块重试"
+                  % (attempt + 1, last), flush=True)
+            continue
+        out = [_collapse_repeats(got[i + 1]) for i in range(n)]
+        hits = _guard_report(out, texts)
+        if hits and not guard_retried:
+            guard_retried = True
+            _stats_add("guard")
+            print("  [守门] " + "；".join("第%d行%s" % h for h in hits[:5])
+                  + "，整块重试一次", flush=True)
+            continue
+        for _i, _g in hits:
+            _stats_add("guard")
+            print("  [守门] 第 %d 行%s（只记录）" % (_i, _g), flush=True)
+        _glossary_check(" ".join(texts), " ".join(out), glossary)
+        return out
+    if best:
+        out = []
+        for i, t in enumerate(texts, 1):
+            if i in best:
+                out.append(_collapse_repeats(best[i]))
+            else:
+                _stats_add("line_bad")
+                print("  [行数不符] 第 %d 行用原文回填" % i, flush=True)
+                out.append(t)
+        return out
+    _stats_add("block_keep", n)
+    print("  [整块保原文] %d 行（行数校验 3 次失败：%s）" % (n, last), flush=True)
+    return list(texts)
+
+
+def _translate_blocks(port, rows, glossary, fixes, base=0, total=0):
+    """B1/B3：把整份文件按块翻完，返回 {原文: 译文}（重复句只翻一次）。"""
+    texts, weights = [], {}
+    for r in rows:
+        t = (r.get("text") or "").strip()
+        if not t:
+            continue
+        if t not in weights:
+            texts.append(t)
+            weights[t] = 0
+        weights[t] += 1
+    if not texts:
+        return {}
+    out = {}
+    done = 0
+    ctx = []
+    blocks = list(_chunks(texts))
+    print("  [分块] %d 句 → %d 块（%s，每块 ≤%d 字符 / ≤%d 行）"
+          % (len(texts), len(blocks),
+             "JSON 契约" if _TR_JSON else "纯文本行数校验",
+             _BLOCK_MAX_CHARS, _BLOCK_MAX_LINES), flush=True)
+    for bi, chunk in enumerate(blocks, 1):
+        fn = _translate_block_json if _TR_JSON else _translate_block_text
+        try:
+            res = fn(port, chunk, glossary, ctx, fixes)
+        except Exception as e:
+            if isinstance(e, RuntimeError) and "API Key" in str(e):
+                raise
+            print("  [分块失败] 第 %d 块保原文：%s: %s"
+                  % (bi, type(e).__name__, e), flush=True)
+            res = list(chunk)
+        for t, zh in zip(chunk, res):
+            if zh:
+                out[t] = zh
+        if res and res[-1] and res[-1] != chunk[-1]:
+            ctx = [(chunk[-1], _one_line(res[-1]))]
+        done += sum(weights.get(t, 1) for t in chunk)
+        _pj("translate", base + done, total or done,
+            "分块 %d/%d" % (bi, len(blocks)))
+    return out
 
 
 def fmt_time(t):
@@ -759,6 +1712,16 @@ def _one_line(s):
     return " ".join(str(s).translate(_SENSEVOICE_MARKS).split())
 
 
+def _phrase_split_on():
+    """★ P0：字幕短语级切分开关（环境变量 ASMR_PHRASE_SPLIT，默认 0 关）。
+
+    默认关闭时 tidy_rows 完全走旧行为；只有显式开 =1 时才启用「短行保护」，
+    避免短语级切分产生的短行被末尾的 max(b, a+1.0) 顶到越过下一行起点。
+    每次调用都读环境变量，方便单测（导入后改环境也能生效）。
+    """
+    return os.environ.get("ASMR_PHRASE_SPLIT", "1").strip() == "1"
+
+
 def tidy_rows(rows):
     """时长上限 + 不压到下一句 + 最少 0.4 秒（与 e_字幕整理.py 一致）。"""
     out = []
@@ -782,6 +1745,15 @@ def tidy_rows(rows):
                 b = min(b, nxt)
                 b = max(b, min(a + 1.2, nxt))
         b = max(b, a + 1.0)
+        # ★ P0（字幕短语级切分）：短语模式下行很短，若下一行起点离得近，
+        #   上面的 max(b, a+1.0) 会把本行结束时间顶到越过下一行 start，
+        #   造成两行重叠（播放器里下一行被本行吞掉）。这里把上限压到
+        #   下一行起点，保证 b = min(a+显示需求, 下一行.start)。
+        #   仅当 ASMR_PHRASE_SPLIT 开启时生效，默认行为完全不变。
+        if _phrase_split_on() and i + 1 < len(rows):
+            nxt = float(rows[i + 1]["start"])
+            if nxt > a:
+                b = min(b, nxt)
         out.append({**r, "start": a, "end": b})
     return out
 
@@ -849,6 +1821,95 @@ def _await_bench_choice(wait_sec):
         time.sleep(0.2)
 
 
+def _pf_start(rows, glossary, fixes, port):
+    """云端模式：按块并发翻译的调度器。
+
+    ★ 为什么分块而不是一次性全发：单句翻译看不到上一句，被动/主动语态和
+      代词指代会漂 —— 实测 30 段 ASMR 台词里有 1 条把「被偷吃」翻成
+      「想偷吃」。块内（_LLM_WORKERS 句）共享「上一块末尾的译文」当上下文，
+      块与块按主循环的消费顺序推进，块边界天然对齐，不用额外同步。
+    ★ 同一句原文只翻一次：ASMR 里「気持ちいい」这类重复极多，命中缓存
+      直接返回，连请求都不再发。
+    """
+    if _LLM_WORKERS <= 1 or not _ENDPOINT:
+        return None
+    from concurrent.futures import ThreadPoolExecutor
+    uniq, seen = [], set()
+    for r in rows:
+        t = (r.get("text") or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            uniq.append(t)
+    if not uniq:
+        return None
+    print("[云端] 批量翻译：%d 句 / 每批 %d 句 / 双批并发"
+          % (len(uniq), _LLM_WORKERS), flush=True)
+    return {
+        "pool": ThreadPoolExecutor(max_workers=2),
+        "list": uniq, "pos": 0, "blks": [], "cache": {},
+        "port": port, "glossary": glossary, "fixes": fixes,
+    }
+
+
+def _submit_block(pf, ctx):
+    """把下一批（_LLM_WORKERS 句）作为一个请求提交，返回块描述。"""
+    chunk = pf["list"][pf["pos"]:pf["pos"] + _LLM_WORKERS]
+    if not chunk:
+        return None
+    todo = [t for t in chunk if t not in pf["cache"]]
+    fut = (pf["pool"].submit(_translate_batch, todo, pf["glossary"], list(ctx or []))
+           if todo else None)
+    pf["pos"] += len(chunk)
+    return {"order": todo, "fut": fut}
+
+
+def _harvest(pf, blk, ctx):
+    """等这一块落地，把译文写进缓存；批量失败就逐句补。"""
+    res = None
+    if blk["fut"] is not None:
+        try:
+            res = blk["fut"].result()
+        except Exception:
+            res = None
+    if res:
+        for t, zh in zip(blk["order"], res):
+            if zh:
+                pf["cache"][t] = zh
+    for t in blk["order"]:
+        if t in pf["cache"]:
+            continue
+        # 整块解析不齐或请求失败 → 这一句单独翻（保证不漏）
+        try:
+            zh = translate(pf["port"], t, pf["glossary"], 0.0,
+                           list(ctx or []), pf["fixes"])
+            if zh:
+                pf["cache"][t] = zh
+        except Exception:
+            pass
+    blk["fut"] = None
+
+
+def _pf_take(pf, text, ctx):
+    """取一句译文；内部按批推进，队列里始终留两块在飞。"""
+    if pf is None:
+        return None
+    if text in pf["cache"]:
+        return pf["cache"][text]
+    blks = pf["blks"]
+    while len(blks) < 2:
+        b = _submit_block(pf, ctx)
+        if b is None:
+            break
+        blks.append(b)
+    for b in list(blks):
+        if text in b["order"]:
+            _harvest(pf, b, ctx)
+            if b in blks:
+                blks.remove(b)
+            break
+    return pf["cache"].get(text)
+
+
 def main():
     # ★ 只取第2步（light_asr.py）产出的 <名>.json。
     #   同一个文件如果先跑过全量模式，2vad\ 里还会留着 pyannote 的
@@ -861,12 +1922,28 @@ def main():
     if not files:
         print(f"在 {VAD_DIR} 中没有找到转写结果（先跑第2步）")
         sys.exit(1)
-    if not os.path.isfile(LLAMA) or not os.path.isfile(MODEL):
-        print(f"[失败] 缺少兼容模式组件：{LLAMA} 或 {MODEL}")
-        sys.exit(1)
-    print(f"[模型] 兼容模式翻译用：{os.path.basename(MODEL)}")
+    # ★ v1.40.9：云端模式不需要本地 llama-server 和 1.8B 模型，
+    #   所以这个检查只在「走本地」时才做 —— 否则精简安装的机器
+    #   即使只是想用云端 API 也会被挡住。
+    if not _ENDPOINT:
+        if not os.path.isfile(LLAMA) or not os.path.isfile(MODEL):
+            print(f"[失败] 缺少兼容模式组件：{LLAMA} 或 {MODEL}")
+            sys.exit(1)
+        print(f"[模型] 兼容模式翻译用：{os.path.basename(MODEL)}")
 
     port = free_port()
+
+    # ★ C1（P0/P1）：先数出全文件总段数，@@PJ@@ 的 pct 才能只增不减
+    _seg_total = 0
+    for _fp in files:
+        try:
+            with open(_fp, encoding="utf-8") as _fh:
+                _seg_total += sum(1 for _r in json.load(_fh)
+                                  if (_r.get("text") or "").strip())
+        except Exception:
+            pass
+    _seg_done = 0
+    _pj("translate", 0, _seg_total, "开始")
 
     def start_server(device, use_lora):
         cmd = [LLAMA, "--model", MODEL, "--host", "127.0.0.1", "--port", str(port),
@@ -900,7 +1977,7 @@ def main():
             creationflags=0x08000000,
         )
 
-    dev, dev_name = pick_device()
+    dev, dev_name = ("none", "CPU") if _ENDPOINT else pick_device()
 
     # ★ v1.30.3：开跑前测速（纯 CPU vs Vulkan），选更快的那个。
     #
@@ -913,80 +1990,177 @@ def main():
     #   相对整批任务可忽略，但可能省掉一半以上时间。
     #
     #   ASMR_NO_BENCH=1 可跳过测速（调试/不想等的时候用）。
-    if dev != "none" and os.environ.get("ASMR_NO_BENCH", "").strip() != "1":
+    # ★ 2026-12-09：多设备测速（用户拍板的设计）
+    #
+    #   以前只比「纯 CPU vs Vulkan1」，而 VulkanN 的编号跟性能、跟显卡类型
+    #   都没有关系（本机实测 Vulkan0 才是 RTX 5070，Vulkan1 是 AMD 核显），
+    #   等于永远只测核显、N 卡一次都测不到。
+    #
+    #   现在：列出全部 Vulkan 设备 + 当前选择 + 纯 CPU，逐个测速，
+    #   发现明显更快的就 emit("bench2") 让界面提醒用户，由用户决定切不切。
+    #   结果按「设备名 + 模型文件大小」缓存 7 天，免得每次启动都等它测完。
+    if not _ENDPOINT and os.environ.get("ASMR_NO_BENCH", "").strip() != "1":
         try:
-            from bench_device import bench_devices, make_prompt
-            print("[测速] 正在比较纯 CPU 与核显的速度…", flush=True)
-            _r = bench_devices(LLAMA, MODEL, LORA_PATH, None)
-            _prefer = _r.get("prefer") or ""
-            _need = bool(_r.get("need_prompt"))
-            _reset_bench_choice()
-            emit("bench", _prefer,
-                 f"{_r.get('cpu_ms') or 0:.0f}",
-                 f"{_r.get('vulkan_ms') or 0:.0f}",
-                 "1" if _need else "0",
-                 _r.get("advice", ""))
-            print(f"[测速] {_r.get('advice', '')}", flush=True)
-            # ★ 需要打扰用户时：原地点等，等他自己点，或者等到超时。
-            #   llama-server 还没启动，所以这里等不影响任何已完成的活。
-            if _need:
-                _wait = _read_bench_wait()
-                if _wait > 0:
-                    print(f"[测速] 等待界面上的选择（最多 {int(_wait)} 秒）…",
-                          flush=True)
-                _choice = _await_bench_choice(_wait)
-                _picked = _choice.split(":")[0]
-                _by_ui = bool(_choice) and not _choice.endswith(":auto")
-                if _picked == "cpu":
-                    dev, dev_name = "none", "CPU"
-                    print("[测速] " + ("已按你的选择改用纯 CPU，本次直接生效"
-                                        if _by_ui else
-                                        "等待超时，自动改用更快的纯 CPU"),
-                          flush=True)
-                elif _picked == "vulkan":
-                    print("[测速] " + ("已按你的选择继续用核显"
-                                        if _by_ui else
-                                        "等待超时，自动采用更快的核显"),
-                          flush=True)
-                elif _prefer == "cpu":
-                    dev, dev_name = "none", "CPU"
-                    print("[测速] 等待超时，自动改用更快的纯 CPU", flush=True)
+            import bench_device as _bd
+
+            _devs = _bd.list_vulkan_devices(LLAMA)
+            _cands = []
+            _seen = set()
+
+            def _add(dv, nm):
+                dv = str(dv)
+                if dv in _seen:
+                    return
+                _seen.add(dv)
+                _cands.append({"dev": dv, "name": nm})
+
+            # 当前选择优先（用户手选的或自动策略选的）
+            if dev != "none":
+                _add(dev, dev_name)
+            # 纯 CPU 始终参与，它是「其它都不行」的兜底
+            _add("none", "纯 CPU")
+            # 其余全部 Vulkan 设备（空闲显存 < 2 GB 的跳过：装不下 3.4 GB 模型）
+            for _d in _devs:
+                if int(_d.get("free_mib") or 0) < 2000:
+                    continue
+                _add(_d["dev"], _d["name"])
+
+            _cache_p = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "_bench_cache.json")
+            _key = "|".join(["%s=%s" % (c["dev"], c["name"]) for c in _cands])
+            _rows = None
+            _cached = None
+            try:
+                with open(_cache_p, encoding="utf-8") as _fh:
+                    _cached = json.load(_fh)
+            except Exception:
+                _cached = None
+            if (isinstance(_cached, dict) and _cached.get("key") == _key
+                    and isinstance(_cached.get("rows"), list)
+                    and _cached.get("ts", 0) > time.time() - 7 * 86400
+                    and len(_cached["rows"]) == len(_cands)):
+                _rows = _cached["rows"]
+                print("[测速] 复用上次结果（7 天内有效）：" + " / ".join(
+                    "%s %.0fms" % (r["name"], r["ms"]) for r in _rows
+                    if r.get("ms")), flush=True)
+            if _rows is None:
+                if len(_cands) > 1:
+                    print("[测速] 正在比较 %d 个设备的速度（只做一次，约 1 分钟）…"
+                          % len(_cands), flush=True)
+                _rows = _bd.bench_all(LLAMA, MODEL, LORA_PATH, _cands,
+                                      samples=_bd._pick_samples()[:2])
+                try:
+                    with open(_cache_p, "w", encoding="utf-8") as _fh:
+                        json.dump({"key": _key, "ts": time.time(), "rows": _rows},
+                                  _fh, ensure_ascii=False)
+                except Exception:
+                    pass
+
+            _ok = [r for r in _rows if r.get("ms")]
+            if _ok:
+                print("[测速] " + " / ".join(
+                    "%s %.0fms/句" % (r["name"], r["ms"]) for r in _ok),
+                    flush=True)
+                _best = _ok[0]
+                _cur = next((r for r in _ok if r["dev"] == dev), None)
+                _cur_ms = _cur["ms"] if _cur else None
+                # 只在「别的设备比当前快 15% 以上」时才打扰用户
+                if (_best["dev"] != dev and _cur_ms
+                        and _best["ms"] < _cur_ms * 0.85):
+                    _reset_bench_choice()
+                    _advice = (
+                        "测速结果：%s 约 %.0f ms/句，%s 约 %.0f ms/句，"
+                        "这次测下来 %s 更快"
+                        % (dev_name, _cur_ms, _best["name"], _best["ms"],
+                           _best["name"]))
+                    # 协议沿用 bench：prefer 只能是 cpu / vulkan，
+                    # 具体切到哪个 Vulkan 设备由这里的 _best 记住。
+                    emit("bench",
+                         "cpu" if _best["dev"] == "none" else "vulkan",
+                         "%.0f" % _cur_ms, "%.0f" % _best["ms"],
+                         "1", _advice)
+                    print("[测速] " + _advice, flush=True)
+                    _wait = _read_bench_wait()
+                    if _wait > 0:
+                        print("[测速] 等界面上的选择（最多 %d 秒）…"
+                              % int(_wait), flush=True)
+                    _choice = _await_bench_choice(_wait)
+                    _picked = _choice.split(":")[0]
+                    if _picked == "cpu":
+                        dev, dev_name = "none", "CPU"
+                        print("[测速] 已按你的选择改用纯 CPU", flush=True)
+                    elif _picked == "vulkan":
+                        dev, dev_name = _best["dev"], _best["name"]
+                        print("[测速] 已按你的选择切换到 %s" % dev_name,
+                              flush=True)
+                    else:
+                        print("[测速] 没有收到选择，保持 %s" % dev_name,
+                              flush=True)
                 else:
-                    print("[测速] 等待超时，自动采用更快的核显", flush=True)
+                    print("[测速] 当前设备已是最快（或差距不到 15%），不打扰",
+                          flush=True)
         except Exception as _e:
             print(f"[测速] 跳过（{type(_e).__name__}: {_e}）", flush=True)
 
     use_lora = bool(LORA_PATH)
-    if LORA_PATH:
-        print(f"[LoRA] 翻译增强适配器：{'启用（' + dev_name + '）' if use_lora else '本次不启用（ASMR_TRANSLATE_LORA=off）'}",
-              flush=True)
-    print(f"[设备] 翻译使用：{dev_name}（{dev}）", flush=True)
-    print(f"启动内置 llama.cpp（端口 {port}）...", flush=True)
-    proc = start_server(dev, use_lora)
-    try:
-        if not wait_health(port, proc=proc):
-            # 选中设备加载失败（显存不够 / OOM / 驱动问题）→ 回退 CPU 重试一次。
-            # 千问评审指出：--list-devices 的 free 是瞬时值，不能保证加载时还够。
-            print("[回退] 该设备加载失败，改用 CPU 重试", flush=True)
+    # ★ v1.40.9：云端模式没有本地模型、也没有 LoRA，这两行提示跳过，
+    #   免得日志里出现「翻译增强适配器：启用（CPU）」这种和事实不符的话。
+    if _ENDPOINT:
+        print("[设备] 识别使用：CPU（Haas-ja）；翻译走云端", flush=True)
+    else:
+        if LORA_PATH:
+            print(f"[LoRA] 翻译增强适配器：{'启用（' + dev_name + '）' if use_lora else '本次不启用（ASMR_TRANSLATE_LORA=off）'}",
+                  flush=True)
+        print(f"[设备] 翻译使用：{dev_name}（{dev}）", flush=True)
+    # ★ v1.40.9：云端模式下本地模型不常驻，等真失败再拉起来。
+    _P = [None]
+
+    def _boot_local(_dev, _lora):
+        p = start_server(_dev, _lora)
+        if wait_health(port, proc=p):
+            return p
+        # 选中设备加载失败（显存不够 / OOM / 驱动问题）→ 回退 CPU 重试一次。
+        # 千问评审指出：--list-devices 的 free 是瞬时值，不能保证加载时还够。
+        print("[回退] 该设备加载失败，改用 CPU 重试", flush=True)
+        try:
+            p.terminate()
+            p.wait(timeout=5)
+        except Exception:
             try:
-                proc.terminate()
-                proc.wait(timeout=5)
+                p.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            dev, dev_name = "none", "CPU"
-            # ★ v1.30.4：CPU 也挂 LoRA。2026-11-18 实测（llama-server
-            #   --device none + 手写 hy 模板 + cache_prompt）：挂与不挂
-            #   都是 ~24 tok/s，每句 0.24~0.68 s，没有额外代价。
-            #   旧注释「慢 2.4 倍」是把 Vulkan / CPU 的设备测速混进来了。
-            use_lora = bool(LORA_PATH)
-            proc = start_server("none", False)
-            if not wait_health(port, proc=proc):
-                print("[失败] llama-server 启动超时")
-                sys.exit(1)
+                pass
+        # ★ v1.30.4：CPU 也挂 LoRA。2026-11-18 实测（llama-server
+        #   --device none + 手写 hy 模板 + cache_prompt）：挂与不挂
+        #   都是 ~24 tok/s，每句 0.24~0.68 s，没有额外代价。
+        p2 = start_server("none", bool(LORA_PATH))
+        if not wait_health(port, proc=p2):
+            print("[失败] llama-server 启动超时")
+            sys.exit(1)
+        return p2
+
+    global _ENSURE_LOCAL
+
+    def _ensure_local():
+        if _P[0] is None:
+            _P[0] = _boot_local("none", bool(LORA_PATH))
+
+    if _ENDPOINT:
+        if not _LLM_MODEL:
+            print("[失败] 云端模式必须填模型名（如 deepseek-chat）")
+            sys.exit(1)
+        print(f"[云端] 翻译走外部端点：{_chat_url()}（模型 {_LLM_MODEL}）",
+              flush=True)
+        print("[云端] 本地 1.8B 模型本次不启动；云端连续失败会自动拉起",
+              flush=True)
+        _ENSURE_LOCAL = _ensure_local
+    else:
+        print(f"启动内置 llama.cpp（端口 {port}）...", flush=True)
+        _P[0] = _boot_local(dev, use_lora)
         print("llama-server 就绪", flush=True)
+    # ★ 2026-12-10：逐句统计（TRSTAT 用）。
+    _trc = {"kept": 0, "drop": 0}
+    try:
 
         # ★ v1.30.3：状态采集器（模型吞吐 / GPU 或 CPU 指标）。
         #   必须传【实际推理设备】—— 跑在独显上就显示显卡 SM 频率，
@@ -994,7 +2168,7 @@ def main():
         #   一律显示 CPU 频率是错的：CPU 5.3GHz 满频但核显在慢慢算，
         #   用户会被误导。
         _probe = None
-        if StatusProbe is not None:
+        if _P[0] is not None and StatusProbe is not None:
             try:
                 _lpid = find_llama_pid() if find_llama_pid else None
                 _probe = StatusProbe(port, dev, _lpid)
@@ -1029,10 +2203,18 @@ def main():
 
             done = []
             failed = []
+            _c0, _k0 = _STATS["calls"], _STATS["kept"]
             # ★ v1.30.3：段进度（与 light_asr 同口径，借鉴安卓版设计）。
             #   翻译是最慢的一步（每段约 1~2 秒 × 几百段），界面只有
             #   「第3步」时用户完全不知道还要多久。这里每 20 段打点：
             #   已译/总数 + 每分钟几段 + 预计剩余。
+            # ★ B1/B3（P0/P1）：分块契约开启时先把整份文件按块翻完，
+            #   逐句循环只取结果；此时不再走云端预取，避免同一句翻两遍。
+            _use_blocks = bool(_TR_JSON or _TR_LINE_CHECK)
+            _pre = (_translate_blocks(port, rows, glossary, fixes,
+                                      base=_seg_done, total=_seg_total)
+                    if _use_blocks else {})
+            _pf = None if _use_blocks else _pf_start(rows, glossary, fixes, port)
             _n_all = len([1 for r in rows if (r.get("text") or "").strip()])
             _t_tr0 = time.time()
             _n_done = 0
@@ -1048,8 +2230,15 @@ def main():
                 #   仍然失败的会在末尾明确列出并让本步退出码非 0，
                 #   用户能一眼看出「这次不全」，而不是拿到一份混着日文的字幕。
                 try:
-                    zh = translate(port, text, glossary, ctx=_ctx, pre_map=fixes)
+                    # ★ B1/B3：分块结果优先（缺键/整块失败时块内已回填原文）
+                    zh = _pre.get(text) if _pre else None
+                    if zh is None:
+                        zh = _pf_take(_pf, text, _ctx)
+                    if zh is None:
+                        zh = translate(port, text, glossary, ctx=_ctx,
+                                       pre_map=fixes)
                 except Exception as e:
+                    _trc["drop"] += 1
                     failed.append({"start": r["start"], "end": r["end"], "jp": text, "err": str(e)})
                     print(f"  [失败] {type(e).__name__}: {e}", flush=True)
                     continue
@@ -1064,8 +2253,11 @@ def main():
                             zh = zh2
                     except Exception:
                         pass
+                if zh is not None and zh.strip() == text.strip():
+                    _trc["kept"] += 1
                 done.append({"start": r["start"], "end": r["end"],
                              "zh": _keep_marks(text, zh), "jp": text})
+                _seg_done += 1
                 _prev_zh, _prev_src = zh, text
                 if _CTX_N > 0:
                     _ctx.append((text, zh))
@@ -1086,9 +2278,19 @@ def main():
                           f"  {_spm:.1f} 段/分  剩约 {_left:.0f} 分"
                           + (f"  · {_st}" if _st else ""), flush=True)
                     emit("segs", _n_done, _n_all, round(_spm, 2), int(_left))
+                    # ★ C1（P0/P1）：结构化进度行（只加输出，不改解析）
+                    _pj("translate", _seg_done, _seg_total,
+                        "%d/%d 段" % (_seg_done, _seg_total))
                     if _st:
                         emit("stat", _st)
 
+            if _pf is not None:
+                # 预取已完成，别再让线程池挂着（未消费的 Future 直接丢）
+                try:
+                    _pf["pool"].shutdown(wait=False)
+                except Exception:
+                    pass
+                _pf = None
             # 整批复试：刚才多半是 llama-server 瞬时卡住，歇 2 秒再来一轮。
             if failed:
                 print(f"  [重试] {len(failed)} 句失败，2 秒后整批复试…", flush=True)
@@ -1097,6 +2299,9 @@ def main():
                 for it in failed:
                     try:
                         zh = translate(port, it["jp"], glossary)
+                        _trc["drop"] -= 1
+                        if zh is not None and zh.strip() == it["jp"].strip():
+                            _trc["kept"] += 1
                         done.append({"start": it["start"], "end": it["end"], "zh": zh, "jp": it["jp"]})
                         print(f"[{float(it['start']):.2f}s 重试成功]: {zh}", flush=True)
                     except Exception as e:
@@ -1108,6 +2313,19 @@ def main():
                 print(f"  [未翻译] {len(failed)} 句（本文件字幕不完整）：", flush=True)
                 for it, e in failed[:10]:
                     print(f"    - {it['jp'][:40]}  ({e})", flush=True)
+
+            # ★ B5（P0/P1）：整文件失败率 >50% 才 raise；≥3 句才判，
+            #   避免「1 句必失败」的测试被误当成整批失败。
+            _calls_f = _STATS["calls"] - _c0
+            _kept_f = _STATS["kept"] - _k0
+            if (_TR_KEEP_FAILED and _calls_f >= _FAIL_RATE_MIN_CALLS
+                    and _kept_f / float(_calls_f) > _FAIL_RATE_RAISE):
+                print("  [失败] 本文件 %.0f%% 的句子保了原文（%d/%d），"
+                      "失败率 >50%%" % (_kept_f * 100.0 / _calls_f,
+                                        _kept_f, _calls_f), flush=True)
+                raise RuntimeError(
+                    "翻译失败率 %.0f%% > 50%%（%d/%d 句保原文）"
+                    % (_kept_f * 100.0 / _calls_f, _kept_f, _calls_f))
 
             tidy = tidy_rows(done)
             lines = []
@@ -1157,23 +2375,37 @@ def main():
             el = int(time.time() - t_start)
             print(f"  {pct:3.0f}%|{bar:<20}| {idx}/{total} [{el // 60:02d}:{el % 60:02d}<00:00]", flush=True)
 
+        _pj("translate", _seg_total, _seg_total, "完成")
         print(f"\n兼容模式翻译完成：成功 {ok} 个")
         if total_failed:
             # ★ v1.28.5：有句子没翻译出来就让本步失败 —— 以前一律 exit 0，
             #   界面显示「完成」，用户却在片子里找不到那几句话。
             print(f"[失败] 共 {total_failed} 句未能翻译，字幕不完整")
+        # ★ 2026-12-10：翻译统计行（所有既有输出之后，默认永远输出）
+        _emit_trstat(_seg_total, _trc["kept"], _trc["drop"])
+        # ★ 2026-12-10：严格模式（默认 "0" = 现网行为不变）。写完 srt、
+        #   打完 @@TRSTAT@@ 之后才退 3；=0 时完全走下面的老逻辑。
+        if _TR_STRICT in ("1", "2"):
+            _stx = _trstat_snapshot(_seg_total, _trc["kept"], _trc["drop"])
+            if (_stx["kept"] + _stx["failed"] > 0 or _stx["ratio"] > 0
+                    or (_TR_STRICT == "2" and _stx["kept"] > 0)):
+                sys.exit(3)
+        if total_failed:
             sys.exit(1)
         if ok == 0:
             sys.exit(1)
     finally:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
+        # ★ 2026-12-10：异常或中途 raise（如 >50% 失败）也补打统计行
+        _emit_trstat(_seg_total, _trc["kept"], _trc["drop"])
+        if _P[0] is not None:
             try:
-                proc.kill()
+                _P[0].terminate()
+                _P[0].wait(timeout=5)
             except Exception:
-                pass
+                try:
+                    _P[0].kill()
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

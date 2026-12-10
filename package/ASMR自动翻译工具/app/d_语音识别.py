@@ -1,4 +1,4 @@
-# ─────────────────────────────────────────────────────────────
+﻿# ─────────────────────────────────────────────────────────────
 # 【必须在任何第三方 CUDA 库之前执行】
 #
 # 让 ONNX Runtime / CTranslate2 能找到 cuDNN 和 cuBLAS。
@@ -55,6 +55,134 @@ from unittest.mock import patch
 from faster_whisper import WhisperModel
 from settings import config
 from events import emit
+
+# ── C1 结构化进度（@@PJ@@）────────────────────────────────────
+# 只【额外】打印一行机读进度，不改动任何现有 stdout/stderr 行、退出码与产物。
+# 开关 ASMR_PROGRESS_JSON（默认 1）；pct 单调不减；同一进程每 2 秒最多一行。
+import json as _pj_json
+import time as _pj_time
+
+_PJ_ENABLED = os.environ.get("ASMR_PROGRESS_JSON", "1").strip().lower() \
+    not in ("0", "false", "off", "no", "")
+_PJ_T0 = _pj_time.time()
+_PJ_EST = float(os.environ.get("ASMR_PROGRESS_EST", "0") or 0)
+_PJ_LAST_T = 0.0
+_PJ_LAST_PCT = -1.0
+
+
+def _pj(stage, cur, total, msg="", pct=None, force=False, min_interval=2.0):
+    global _PJ_LAST_T, _PJ_LAST_PCT
+    if not _PJ_ENABLED:
+        return
+    _now = _pj_time.time()
+    if (not force) and (_now - _PJ_LAST_T) < min_interval:
+        return
+    try:
+        _cur = int(cur)
+        _tot = int(total)
+    except Exception:
+        return
+    if pct is None:
+        if _tot > 0:
+            pct = _cur / _tot * 100.0
+        else:
+            _el = _now - _PJ_T0
+            pct = min(99.0, _el / _PJ_EST * 100.0) if _PJ_EST > 0 else 0.0
+    try:
+        pct = float(pct)
+    except Exception:
+        pct = 0.0
+    if pct < _PJ_LAST_PCT:
+        pct = _PJ_LAST_PCT
+    if pct > 100.0:
+        pct = 100.0
+    if pct < 0.0:
+        pct = 0.0
+    _PJ_LAST_T = _now
+    _PJ_LAST_PCT = pct
+    try:
+        _line = _pj_json.dumps(
+            {"stage": stage, "cur": _cur, "total": _tot,
+             "pct": round(pct, 1), "msg": msg},
+            ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return
+    print("@@PJ@@ " + _line, flush=True)
+
+
+# ★ P2（全量/精简模式词级打轴）：用 whisper segment.words 的真实词时间切短语级字幕。
+#   ASMR_WORD_SPLIT=0 可完全关闭（回退整段一行 + whisper_split 按字数比例拆）。
+_WORD_SPLIT = os.environ.get("ASMR_WORD_SPLIT", "1").strip() != "0"
+
+
+def _seg_words(seg):
+    """取 faster-whisper segment 的词级时间 [(word_text, start, end), ...]。"""
+    ws = getattr(seg, "words", None) or []
+    out = []
+    for w in ws:
+        wt = getattr(w, "word", "") or ""
+        t0 = getattr(w, "start", None)
+        t1 = getattr(w, "end", None)
+        if not wt or t0 is None or t1 is None:
+            continue
+        out.append((wt, float(t0), float(t1)))
+    return out
+
+
+def _word_split_rows(words, seg_a, seg_b, max_chars=16, max_dur=5.0, hard=24, hard_len=30):
+    """按真实词时间把一段 whisper segment 切成短语级行 [(start,end,text), ...]。
+
+    切点优先级：句末标点 > 到达字数/时长上限 > 词间停顿(>=0.35s)。
+    文本 = 命中词的 word 原样拼接，保证不丢字、不改写。
+    """
+    import re as _rwre
+    _punct = _rwre.compile(r"[。！？!?…、，,；;：:）)」』】]$")
+    _cjk = _rwre.compile(r"[\u4e00-\u9fff]")
+    rows = []
+    cur = []
+    cur_chars = 0
+    cs = None
+    for i, (w, t0, t1) in enumerate(words):
+        if cs is None:
+            cs = t0
+        cur.append((w, t0, t1))
+        cur_chars += len(_cjk.findall(w))
+        gap = (words[i + 1][1] - t1) if i + 1 < len(words) else 0.0
+        end_p = bool(_punct.search(w))
+        _cur_len = sum(len(x[0]) for x in cur)
+        if (end_p and cur_chars >= 4) or cur_chars >= max_chars \
+                or (t1 - cs) >= max_dur or gap >= 0.35 or cur_chars >= hard \
+                or _cur_len >= hard_len:
+            t = "".join(x[0] for x in cur).strip()
+            if t:
+                rows.append((cs, cur[-1][2], t))
+            cur = []
+            cur_chars = 0
+            cs = None
+    if cur:
+        t = "".join(x[0] for x in cur).strip()
+        if t:
+            rows.append((cs, cur[-1][2], t))
+    out = []
+    for (a, b, t) in rows:
+        a = max(a, seg_a)
+        b = min(b, seg_b)
+        if b <= a:
+            b = a + 0.01
+        out.append((round(a, 2), round(b, 2), t))
+    for i in range(1, len(out)):
+        if out[i][0] < out[i - 1][1]:
+            pa, pb, pt = out[i - 1]
+            if out[i][0] > pa:
+                out[i - 1] = (pa, out[i][0], pt)
+    if max_dur and max_dur > 0:
+        _c = []
+        for (a, b, t) in out:
+            if b - a > max_dur:
+                b = round(a + max_dur, 2)
+            _c.append((a, b, t))
+        out = _c
+    return out
 
 
 # ─────────────────────────────────────────────────────────────
@@ -786,6 +914,10 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
         print(f"  [分段] {len(vad_subs)} 个 VAD 段 → {len(_clips)} 个解码窗口"
               f"（最长 {max(b - a for a, b in _clips):.1f}s）")
 
+    _pj_starts = [c[0] for c in _clips] if _clips else []
+    _pj("d", _task_idx - 1, _total_tasks, f"开始 {Path(audio_path).name}",
+        pct=(_task_idx - 1) / max(1, _total_tasks) * 100.0)
+
     _diag(f"→ 准备调用 transcribe  窗口 {len(_clips)} 个  clip_flat {len(_clip_flat)} 个"
           f"  提交可用 {_mem_now()[1]:.1f} GB  显存 {_vram_now()}")
 
@@ -960,6 +1092,24 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
                 _tap, _tap_done = None, None
         for segment in segments:
             _seg_i += 1
+            # C1 结构化进度：按解码窗口算，映射到全局（跨文件不倒退）
+            if _PJ_ENABLED:
+                try:
+                    if _clips:
+                        import bisect as _pjb
+                        _pjidx = _pjb.bisect_right(_pj_starts, float(segment.end))
+                        _pjd = max(0, min(len(_clips), _pjidx))
+                        _pjt = len(_clips)
+                        _pjfrac = (_pjd / _pjt) if _pjt else 0.0
+                        _pjmsg = f"{Path(audio_path).name} {_pjd}/{_pjt}段"
+                    else:
+                        _pjdt = float(getattr(_ti, "duration", 0.0) or 0.0)
+                        _pjfrac = min(0.95, float(segment.end) / _pjdt) if _pjdt > 0 else 0.0
+                        _pjmsg = f"{Path(audio_path).name} 识别中"
+                    _pj("d", _task_idx, _total_tasks, _pjmsg,
+                        pct=((_task_idx - 1) + _pjfrac) / max(1, _total_tasks) * 100.0)
+                except Exception:
+                    pass
             if _seg_i % _DIAG_PROGRESS_EVERY == 1:
                 _diag(f"  推理中 第 {_seg_i} 段  t={segment.start:.1f}s  "
                       f"提交可用 {_mem_now()[1]:.1f} GB  显存 {_vram_now()}")
@@ -1195,15 +1345,23 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
                 _prev_zh = _cz
                 _prev_dur = _b - _a
 
-            raw_rows.append((_a, _b, text))
-            print(f"[{_a:.2f}s -> {_b:.2f}s]: {text}")
+            _add = [(_a, _b, text)]
+            if _WORD_SPLIT:
+                _ws = _seg_words(segment)
+                if len(_ws) >= 2:
+                    _sp = _word_split_rows(_ws, _a, _b)
+                    if _sp:
+                        _add = _sp
+            for (_ra, _rb, _rt) in _add:
+                raw_rows.append((_ra, _rb, _rt))
+                print(f"[{_ra:.2f}s -> {_rb:.2f}s]: {_rt}")
             # ★ v1.30.9：实时预览用 `subraw` —— 这是 whisper 的【原始顺序】，
             #   后面还有 merge_segments + enforce_timeline 会重排，所以界面上
             #   会出现时间戳倒退。Rust 侧会加「识别中，顺序可能乱」的标记，
             #   定稿后再用 `sub` 重填一遍（见 write_srt 之前）。
-            emit("subraw", f"{_a:.2f}", f"{_b:.2f}", text)
-            if _tap is not None:
-                _tap(_a, _b)
+                emit("subraw", f"{_ra:.2f}", f"{_rb:.2f}", _rt)
+                if _tap is not None:
+                    _tap(_ra, _rb)
             # ★ v1.30.9：emit("sub") 不在这里发。
             #
             #   这里是 whisper 的【原始输出顺序】，后面还有 merge_segments
@@ -1236,12 +1394,12 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
                     if nxt > a:
                         # 允许最多重叠 0.6 秒（后一条覆盖前一条），与 srt.rs 一致
                         nb = min(nb, nxt + 0.6)
-                        nb = max(nb, min(a + 1.2, nxt))
+                        nb = (nb if _WORD_SPLIT else max(nb, min(a + 1.2, nxt)))
                 if nb <= a:
                     nb = a + 0.8
                 asr_rows.append((a, nb, t))
                 continue
-            nb = _cap_row_end(a, b, t, vad_subs)
+            nb = (b if _WORD_SPLIT else _cap_row_end(a, b, t, vad_subs))
             if i + 1 < len(raw_rows):
                 nxt = raw_rows[i + 1][0]
                 if nxt > a:
@@ -1254,7 +1412,7 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
                     _tail = _speech_tail(a, vad_subs)
                     _limit = nxt if (_tail is None or _tail <= nxt + 0.15) else min(_tail, a + 20.0)
                     nb = min(nb, _limit)
-                    nb = max(nb, min(a + 1.2, nxt))   # ★ v1.28.4：最少显示 1.2 秒（原 0.5）
+                    nb = (nb if _WORD_SPLIT else max(nb, min(a + 1.2, nxt)))   # ★ v1.28.4：最少显示 1.2 秒（原 0.5）
             if nb <= a:
                 nb = a + 0.8
             asr_rows.append((a, nb, t))
@@ -1431,6 +1589,21 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
             except Exception as _e:
                 print(f"  [术语] 跳过（{type(_e).__name__}: {_e}）")
 
+        # ★ 2026-12-10：碎片行合并后处理（ASMR_SHORT_MERGE 开关，默认开；设 0 关闭）。
+        #   把 ≤1 字的碎片行并入相邻正常行，压低「是 / 不 / 嗯」这类碎字幕；
+        #   只并 gap<=0.6s 的邻行，不跨长静音、不超 24 字、保持单调不重叠。
+        if os.environ.get("ASMR_SHORT_MERGE", "1").strip() != "0" and asr_rows:
+            try:
+                from short_merge import merge_short_rows
+                _m_in = [{"start": float(_sa), "end": float(_sb), "zh": _st}
+                         for _sa, _sb, _st in asr_rows]
+                _m_out, _m_st = merge_short_rows(_m_in)
+                asr_rows = [(_r["start"], _r["end"], _r["zh"]) for _r in _m_out]
+                print(f"  [碎片合并] 合并 {_m_st['merged']} 行，"
+                      f"≤1字 {_m_st['short_before']}→{_m_st['short_after']}")
+            except Exception as _e:
+                print(f"  [碎片合并] 跳过（{type(_e).__name__}: {_e}）")
+
         # ★ v1.30.9：定稿之后再发预览事件。
         #
         #   此时 asr_rows 已经过 merge_segments（去重合并）+ enforce_timeline
@@ -1472,8 +1645,11 @@ for _task_idx, (audio_path, vad_log_path, asr_log_path) in enumerate(audio_tasks
         _diag(f"✓ 字幕已写盘 {asr_log_path}")
 
     print(f"处理完成，保存至: {asr_log_path}")
+    _pj("d", _task_idx, _total_tasks, "完成",
+        pct=_task_idx / max(1, _total_tasks) * 100.0)
 
 emit("stage", "done", 4)
+_pj("d", _total_tasks, _total_tasks, "全部完成", pct=100.0, force=True)
 print("\n所有 ASR 任务处理完毕！")
 
 # ★ v1.25.1：主动跳过 CUDA 析构，别让进程以 0xC0000409 退出。
