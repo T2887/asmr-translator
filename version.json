@@ -1,13 +1,20 @@
 {
-  "version": "1.7",
-  "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.7/ASMR-Translator-Setup_v1.7.exe",
-  "page": "https://github.com/T2887/asmr-translator/releases/tag/v1.7",
-  "notes": "这一版把字幕切成更短、更贴嘴型，长素材跑起来也不再忽快忽慢。\n\n## 改了什么\n\n- **字幕跟得上嘴**：断句改成按词级切，超过 8 秒的长字幕几乎清零（实测四类素材从 314 条降到 4 条），每行从 2.9~5.9 秒缩到 1.7~2.8 秒。\n- **碎句自动并**：只剩一两个字的行少了一半（171 → 100），合并后总字数不变。\n- **进度按真实段数走**：每一段都报「第几段/共几段」，长素材不再走走停停。\n- **翻译按块走（默认开）**：同样质量下快 38%~82%；模型吐坏 JSON 会逐对修复，丢行率从 4% 降到 0.4%，失败的行保留日文原文并在结尾报数量。\n- **自检只写日志**：识别空返回、复读、密度异常会记到 `3asr\\<文件名>.lowconf.txt`，不影响出片。\n\n**可选**：设置 `ASMR_ASS=1` 可多出一份 `.ass` 字幕。\n\n模型和运行环境没变，老用户只下这 60 MB 主程序包。",
+  "version": "1.7.1",
+  "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.7.1/ASMR-Translator-Setup_v1.7.1.exe",
+  "page": "https://github.com/T2887/asmr-translator/releases/tag/v1.7.1",
+  "notes": "这一版修好了 1.7 里「翻译模型包装不上」的问题。\n\n1.7 的更新器把分卷模型包拼成一个文件再执行，实测拼出来的不是合法安装器（安装时直接报错退出）。现在改成按原名把分卷下到同一目录、由安装器自己读卷，真机验证通过。\n\n**1.7 的用户**：升到这一版后，点「检查更新」就能自动拿到 3.4 GB 翻译模型包（分 4 卷下载，约 3~10 分钟，视网络），装完重启即用。\n\n其余同 1.7：\n- **字幕跟得上嘴**：断句按词级切，超过 8 秒的长字幕几乎清零\n- **碎句自动并**：只剩一两个字的行少一半，合并后总字数不变\n- **进度按真实段数走**\n- **翻译按块走（默认开）**：丢行率 4% → 0.4%，失败的行保留日文原文并报数量\n- **自检只写日志**：识别空返回/复读/密度异常写 `3asr\\<文件名>.lowconf.txt`\n\n**可选**：`ASMR_ASS=1` 多出一份 `.ass` 字幕。",
   "runtime_patch": {
     "version": "1.30.0",
     "url": "https://github.com/T2887/asmr-translator/releases/download/v1.30.0/ASMR-RuntimePatch_v1.30.0.exe",
     "size_mb": 365,
     "notes": "这是 v1.25 及更早版本运行环境包的升级补丁：补上 Haas-ja 日语识别模型（459 MB）和 sherpa-onnx 运行库。装之前请先退出程序。\n如果装的是 v1.30.0 或更新的全新环境包，则不需要这个补丁。"
+  },
+  "model_pack": {
+    "version": "1.5.1",
+    "url": "https://gh-proxy.com/https://github.com/T2887/asmr-translator/releases/download/v1.7/ASMR-ModelPack_v1.5.1.exe",
+    "size_mb": 3300,
+    "sha256": "6a2fa80056562aec6806a89cb412a08320ab37537ce5e259d6b80ca2e974ddd7",
+    "notes": "翻译模型更新包（Gemma-4-E2B 微调版，3.4 GB，自动分卷下载后静默安装）。\n只有用旧版运行环境包（V1.5 及更早）的用户才需要；装 V1.5.1 环境包的用户不需要。"
   },
   "mirrors": [
     {
@@ -20,7 +27,7 @@
     }
   ],
   "runtime": {
-    "note": "运行环境约 9.6 GB，只有首次安装需要（解压出 6 个文件同目录再装）",
+    "note": "运行环境约 9.5 GB（V1.5.1，已含最新翻译模型），只有首次安装需要：网盘里解压出的 6 个文件放同一目录，运行 exe 安装。",
     "mirrors": [
       {
         "name": "百度网盘",
